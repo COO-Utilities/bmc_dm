@@ -1,0 +1,3 @@
+# Keep BMC's mirror files byte for byte: profiles are XOR-scrambled, maps may use CRLF
+configs/**/*.dm binary
+configs/**/*.map -text

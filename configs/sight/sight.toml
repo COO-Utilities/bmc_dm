@@ -1,5 +1,7 @@
 # Sight BMC DM: BmcDmController("configs/sight/sight.toml")
-# actuator_map.txt and the flats sit beside this file; unknown keys are rejected
+# Everything for this mirror is in this folder: BMC's profile (30CW009#052.dm) and the map
+# it names (KILO648.map), which the SDK reads from here, actuator_map.txt and flats/.
+# Unknown keys are rejected
 
 [dm]
 name = "Sight DM"
@@ -8,25 +10,30 @@ serial_number = "30CW009#052"
 default_flat = "inst"
 
 [limits]
-# Normalized commands; the hardware range is 0 to 1
+# Normalized commands; the hardware range is 0 to 1, where 1 is the profile's vlim
+# (248 V), so 0.98 is 243 V. High enough for BMC's factory flat (peak 0.975)
 minimum = 0.0
-maximum = 0.8
+maximum = 0.98
 
 [flats]
-# Name = file beside this one: a .npy surface or a BMC .txt vector
-inst = "inst.npy"          # Sight_INST_flat.npy
-quick = "quick.npy"        # SightDM_2024Oct4_QuickFlat.npy
-mean250 = "mean250.npy"    # SightDM_2024Oct7_Mean250.npy
-mean400 = "mean400.npy"    # SightDM_2024Oct7_Mean400.npy
-mean500 = "mean500.npy"    # SightDM_2024Oct7_Mean500.npy
-mean600 = "mean600.npy"    # SightDM_2024Oct7_Mean600.npy
-mean700 = "mean700.npy"    # SightDM_2024Oct7_Mean700.npy, peaks at 0.9 so it is clipped to 0.8
+# Name = file in flats/, under the name the optical team gave it: a .npy surface or a BMC
+# .txt vector. flat_inst.txt and flat_500.txt are kept in flats/ but not listed: they are
+# Sight_INST_flat and Mean500 transposed, so loaded as vectors they would reach the mirror
+# flipped across its diagonal
+inst = "flats/Sight_INST_flat.npy"
+quick = "flats/SightDM_2024Oct4_QuickFlat.npy"
+mean250 = "flats/SightDM_2024Oct7_Mean250.npy"
+mean400 = "flats/SightDM_2024Oct7_Mean400.npy"
+mean500 = "flats/SightDM_2024Oct7_Mean500.npy"
+mean600 = "flats/SightDM_2024Oct7_Mean600.npy"
+mean700 = "flats/SightDM_2024Oct7_Mean700.npy"  # peaks at 0.900
+# BMC's factory flat, under the old control code's name for it; peaks at 0.975
+bmc_basic = "flats/30CW009#052_FLAT_MAP_COMMANDS.txt"
 
 [sdk]
-# Only needed when the SDK or the DM's profile is outside the default install
-# profiles_path = "/opt/Boston Micromachines/Profiles"
-# maps_path = "/opt/Boston Micromachines/Map"
+# The BMC PCIe card this mirror's driver box is cabled to, counted from 1
+pcie_card = 1
 
 [log]
-# Defaults to bmc_dm.log in the working directory
-# file = "logs/bmc_dm.log"
+# Defaults to bmc_dm_sight.log in the working directory
+# file = "logs/bmc_dm"

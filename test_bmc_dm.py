@@ -1,5 +1,8 @@
 """Tests for the BMC DM driver against a fake BMC DM-SDK module"""
 
+# One test module for the one-module driver
+# pylint: disable=too-many-lines
+
 import sys
 import threading
 import types
@@ -11,15 +14,19 @@ from typing import ClassVar
 import numpy as np
 import pytest
 
+import bmc_dm
 from bmc_dm import (
     LAST_COMMAND_FILE,
     NO_ACTUATOR,
+    PROFILE_KEY,
     ActuatorMap,
     BmcDmController,
     ConfigError,
     DMConfig,
     DMError,
+    DriverType,
     MirrorState,
+    Profile,
     actuators,
     columns,
     crosshair,
@@ -37,7 +44,8 @@ ERR_NO_HW = 2
 SIGHT_SERIAL = "30CW009#052"
 SIGHT_CONFIG = Path(__file__).resolve().parent / "configs" / "sight" / "sight.toml"
 SIGHT_MAP = ActuatorMap.circular(28)
-SIGHT_FLATS = {"inst", "quick", "mean250", "mean400", "mean500", "mean600", "mean700"}
+SIGHT_FLATS = {"inst", "quick", "mean250", "mean400", "mean500", "mean600", "mean700", "bmc_basic"}
+SIGHT_MAXIMUM = 0.98
 ZEROS = [0.0] * 648
 
 # Edge actuators hardcoded in DM_Sight_20251008.py
@@ -49,6 +57,23 @@ SIGHT_EDGE_ACTUATORS = [
     *(564, 585, 586, 605, 606, 607, 622, 623, 624, 625, 636, 637),
     *range(638, 648),
 ]
+
+# Sight's profile, as in configs/sight/30CW009#052.dm
+PCIE_PROFILE = (
+    "type=1",
+    "hva=2",
+    "use_fiber=1",
+    "use_CL=0",
+    "burst_mode=0",
+    "fiber_mode=1",
+    "size=648",
+    "maxv=295",
+    "vlim=248",
+    "map=KILO648.map",
+    "calibration=",
+    "inactive=0",
+)
+DUMMY_PROFILE = ("type=2", "hva=0", "size=648", "maxv=300", "vlim=150", "map=", "inactive=0")
 
 BUNDLE_TOML = """
 [dm]
@@ -66,6 +91,7 @@ vector = "vector.txt"
 
 [sdk]
 profiles_path = "profiles"
+pcie_card = 1
 
 [log]
 file = "logs/dm"
@@ -85,6 +111,7 @@ class FakeBmcDm:
     def __init__(self) -> None:
         """Start with no serial, paths or commands, and register the instance"""
         self.serial_number: str | None = None
+        self.device_id: int | None = None
         self.paths: dict[str, str] = {}
         self.sent: list[list[float]] = []
         self.close_count = 0
@@ -100,6 +127,16 @@ class FakeBmcDm:
         """Record the maps path and return path_status"""
         self.paths["maps"] = path
         return self.path_status
+
+    def set_calibrations_path(self, path: str) -> int:
+        """Record the calibrations path and return path_status"""
+        self.paths["calibrations"] = path
+        return self.path_status
+
+    def set_device_id(self, device_id: int) -> int:
+        """Record the PCIe card and return NO_ERR"""
+        self.device_id = device_id
+        return NO_ERR
 
     def open_dm(self, serial_number: str) -> int:
         """Record the serial and return open_status"""
@@ -137,6 +174,18 @@ def fixture_fake_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
     """Install a fake bmc module and reset its recorded instances"""
     monkeypatch.setitem(sys.modules, "bmc", types.SimpleNamespace(BmcDm=FakeBmcDm, NO_ERR=NO_ERR))
     monkeypatch.setattr(FakeBmcDm, "instances", [])
+
+
+@pytest.fixture(name="cards", autouse=True)
+def fixture_cards(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> Path:
+    """Fake two PCIe cards' device nodes and return their folder"""
+    folder = tmp_path_factory.mktemp("dev")
+    for index in range(2):
+        (folder / f"bmc_mdrv{index}").touch()
+    monkeypatch.setattr(bmc_dm, "PCIE_DEVICE", str(folder / "bmc_mdrv{}"))
+    return folder
 
 
 @pytest.fixture(name="flat")
@@ -179,8 +228,21 @@ def _bare_dm() -> BmcDmController:
     return dm
 
 
-def _bundle(tmp_path: Path, toml: str = BUNDLE_TOML) -> Path:
-    """Write a bundle (map, .npy and .txt flats, TOML) into tmp_path and return the TOML path"""
+def _write_profile(folder: Path, serial: str, lines: tuple[str, ...]) -> Path:
+    """Write a profile scrambled the way BMC stores it, and return its path"""
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f"{serial}.dm"
+    path.write_bytes(b"\n".join(bytes(b ^ PROFILE_KEY for b in line.encode()) for line in lines))
+    return path
+
+
+def _bundle(
+    tmp_path: Path, toml: str = BUNDLE_TOML, profile: tuple[str, ...] = PCIE_PROFILE
+) -> Path:
+    """Write a bundle (map, .npy and .txt flats, TOML, BMC's profile and channel map) into
+    tmp_path and return the TOML path"""
+    _write_profile(tmp_path / "profiles", "SERIAL", profile)
+    (tmp_path / "KILO648.map").write_text("\n".join(map(str, range(1024))))
     np.savetxt(tmp_path / "actuator_map.txt", SIGHT_MAP.indices, fmt="%4d", header="test map")
     np.save(tmp_path / "surface.npy", np.where(SIGHT_MAP.mask, 0.5, 0.0))
     np.savetxt(tmp_path / "vector.txt", np.linspace(0, 0.6, 648))
@@ -261,13 +323,16 @@ def test_map_shape_errors() -> None:
 
 
 def test_load_bundle(tmp_path: Path) -> None:
-    """Check a bundle loads its map and flats from beside the TOML and resolves paths"""
+    """Check a bundle loads its map, flats and profile from beside the TOML and resolves paths"""
     config = DMConfig.load(_bundle(tmp_path))
     assert config.name == "Test DM" and config.serial_number == "SERIAL"
     assert config.soft_limits == (0.0, 0.8) and isinstance(config.soft_limits[0], float)
     np.testing.assert_array_equal(config.actuator_map.indices, SIGHT_MAP.indices)
     assert config.default_flat == "surface"
-    assert config.sdk_profiles_path == tmp_path / "profiles" and config.sdk_maps_path is None
+    assert config.sdk_profiles_path == tmp_path / "profiles"
+    assert config.sdk_maps_path == config.sdk_calibrations_path == tmp_path
+    assert config.pcie_card == 1
+    assert config.profile is not None and config.profile.driver_type == DriverType.PCIE
     assert config.logfile == str(tmp_path / "logs" / "dm")
     assert config.last_command_path == tmp_path / LAST_COMMAND_FILE
     np.testing.assert_array_equal(config.flats["surface"], np.where(SIGHT_MAP.mask, 0.5, 0.0))
@@ -278,10 +343,13 @@ def test_load_bundle(tmp_path: Path) -> None:
 
 
 def test_minimal_bundle_defaults(tmp_path: Path) -> None:
-    """Check optional keys default: name from the file, no serial, log in the working folder"""
+    """Check optional keys default: name from the file, no serial or profile, the SDK reading
+    the bundle's folder, a log named after the TOML in the working folder"""
     config = DMConfig.load(_bundle(tmp_path, "[limits]\nminimum = 0.0\nmaximum = 0.8\n"))
     assert config.name == "dm" and config.serial_number is None and not config.flats
-    assert config.default_flat is None and config.logfile == "bmc_dm"
+    assert config.default_flat is None and config.logfile == "bmc_dm_dm"
+    assert config.profile is None and config.pcie_card is None
+    assert config.sdk_profiles_path == config.sdk_maps_path == tmp_path
 
 
 def test_single_flat_is_the_default(tmp_path: Path) -> None:
@@ -299,6 +367,11 @@ def test_single_flat_is_the_default(tmp_path: Path) -> None:
         ("maximum = 0.8", 'maximum = "0.8"', "maximum must be a float"),
         ("maximum = 0.8", "maximum = true", "maximum must be a float"),
         ('serial_number = "SERIAL"', "serial_number = 30", "serial_number must be a str"),
+        ("pcie_card = 1", "pcie_card = true", "pcie_card must be a int"),
+        ("pcie_card = 1", "pcie_card = 0", "counts from 1"),
+        ("pcie_card = 1", "", "needs \\[sdk\\] pcie_card"),
+        ('profiles_path = "profiles"', 'profiles_path = "missing"', "missing does not exist"),
+        ('serial_number = "SERIAL"', 'serial_number = "NOPROFILE"', "NOPROFILE.dm"),
         ("maximum = 0.8", "maximum = 1.5", "Soft limits"),
         ('default_flat = "surface"', 'default_flat = "missing"', "Default flat"),
         ('surface = "surface.npy"', 'surface = "surface.fits"', ".npy or .txt"),
@@ -334,15 +407,79 @@ def test_config_file_errors(tmp_path: Path) -> None:
         DMConfig.load(path)
 
 
+@pytest.mark.parametrize(
+    "old, new, match",
+    [
+        ("type=1", "type=5", "type '5'"),
+        ("size=648", "size=952", "size '952'"),
+        ("vlim=248", "vlim=300", "at most maxv"),
+        ("maxv=295", "", "vlim 248.0 must be"),
+        ("map=KILO648.map", "map=KILO648C.map", "map 'KILO648C.map'"),
+        ("map=KILO648.map", "map=", "must name a map"),
+        ("calibration=", "calibration=missing.cal", "calibration 'missing.cal'"),
+        ("hva=2", "hva=7", "hva '7'"),
+        ("use_CL=0", "use_CL=1", "exactly one of use_fiber and use_CL"),
+        ("fiber_mode=1", "fiber_mode=0", "kilo driver needs"),
+        ("burst_mode=0", "burst=0", "keys the SDK does not know: \\['burst'\\]"),
+    ],
+)
+def test_profile_errors(tmp_path: Path, old: str, new: str, match: str) -> None:
+    """Check a profile the SDK would accept but should not raises ConfigError"""
+    assert old in PCIE_PROFILE
+    profile = tuple(new if line == old else line for line in PCIE_PROFILE)
+    with pytest.raises(ConfigError, match=match):
+        DMConfig.load(_bundle(tmp_path, profile=tuple(line for line in profile if line)))
+
+
+def test_profile_driver_settings(tmp_path: Path) -> None:
+    """Check S-driver and Camera Link settings, and that a dummy profile needs no map or card"""
+    s_driver = ("type=1", "hva=1", "use_fiber=1", "use_CL=0", "fiber_mode=1")
+    camera_link = ("type=1", "hva=0", "use_fiber=1", "use_CL=0")
+    common = ("size=648", "maxv=295", "vlim=248", "map=KILO648.map")
+    for driver, match in ((s_driver, "S-driver"), (camera_link, "Camera Link")):
+        with pytest.raises(ConfigError, match=match):
+            DMConfig.load(_bundle(tmp_path, profile=driver + common))
+    toml = BUNDLE_TOML.replace("pcie_card = 1", "")
+    profile = DMConfig.load(_bundle(tmp_path, toml, DUMMY_PROFILE)).profile
+    assert profile is not None and profile.driver_type == DriverType.DUMMY
+
+
+def test_profile_is_decoded_like_the_sdk(tmp_path: Path) -> None:
+    """Check scrambled lines decode, a carriage return before the newline is dropped, and
+    the entries are read-only"""
+    path = _write_profile(tmp_path, "SERIAL", ("type=1", "map=KILO648.map"))
+    path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+    profile = Profile.read(path)
+    assert dict(profile.entries) == {"type": "1", "map": "KILO648.map"}
+    assert profile.number("type") == 1 and np.isnan(profile.number("vlim"))
+    with pytest.raises(TypeError):
+        profile.entries["type"] = "2"  # type: ignore[index]
+    with pytest.raises(ConfigError, match="NOFILE.dm"):
+        Profile.read(tmp_path / "NOFILE.dm")
+
+
 def test_sight_bundle() -> None:
-    """Check the shipped Sight bundle loads with its map, serial, limits and flats"""
+    """Check the shipped Sight bundle loads with its map, serial, limits, flats and BMC's
+    profile, all read from its own folder"""
     config = DMConfig.load(SIGHT_CONFIG)
     assert config.name == "Sight DM" and config.serial_number == SIGHT_SERIAL
+    folder = SIGHT_CONFIG.parent
+    assert config.sdk_profiles_path == config.sdk_maps_path == folder
+    assert config.pcie_card == 1 and config.profile is not None
+    assert config.profile.entries["map"] == "KILO648.map"
+    assert (config.profile.number("maxv"), config.profile.number("vlim")) == (295, 248)
+    flats = folder / "flats"
+    factory = np.loadtxt(flats / "30CW009#052_FLAT_MAP_COMMANDS.txt")
+    assert factory.shape == (648,) and factory.max() == pytest.approx(0.975, abs=1e-3)
+    # The unlisted text flats are two of the listed flats, transposed
+    for name, text in (("inst", "flat_inst.txt"), ("mean500", "flat_500.txt")):
+        transposed = SIGHT_MAP.to_surface(np.loadtxt(flats / text)).T
+        np.testing.assert_allclose(transposed, config.flats[name], atol=1e-6)
     np.testing.assert_array_equal(config.actuator_map.indices, SIGHT_MAP.indices)
-    assert config.soft_limits == (0.0, 0.8)
+    assert config.soft_limits == (0.0, SIGHT_MAXIMUM)
     assert set(config.flats) == SIGHT_FLATS and config.default_flat == "inst"
     for flat in config.flats.values():
-        assert not flat[~SIGHT_MAP.mask].any() and 0.0 <= flat.min() and flat.max() <= 0.9
+        assert not flat[~SIGHT_MAP.mask].any() and 0.0 <= flat.min() and flat.max() <= SIGHT_MAXIMUM
 
 
 # Controller: connection
@@ -376,16 +513,63 @@ def test_connect_serial_override(config: DMConfig) -> None:
     assert _sdk().serial_number == "OTHER"
 
 
-def test_connect_sets_sdk_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_connect_sets_sdk_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Check configured SDK paths are set before opening, and failures raise DMError"""
+    folders = {name: tmp_path / name for name in ("profiles", "maps", "calibrations")}
+    for folder in folders.values():
+        folder.mkdir()
     config = DMConfig(
-        "DM", SIGHT_MAP, (0.0, 0.8), sdk_profiles_path=Path("/p"), sdk_maps_path=Path("/m")
+        "DM",
+        SIGHT_MAP,
+        (0.0, 0.8),
+        sdk_profiles_path=folders["profiles"],
+        sdk_maps_path=folders["maps"],
+        sdk_calibrations_path=folders["calibrations"],
     )
     BmcDmController(config, log=False).connect("serial")
-    assert FakeBmcDm.instances[0].paths == {"profiles": "/p", "maps": "/m"}
+    assert FakeBmcDm.instances[0].paths == {name: str(path) for name, path in folders.items()}
     monkeypatch.setattr(FakeBmcDm, "path_status", ERR_NO_HW)
-    with pytest.raises(DMError, match="set /p"):
+    with pytest.raises(DMError, match="set .*profiles"):
         BmcDmController(config, log=False).connect("serial")
+
+
+def test_connect_selects_the_pcie_card(tmp_path: Path, cards: Path) -> None:
+    """Check a PCIe profile's card is selected before opening, and a missing card is refused
+    before the SDK opens anything"""
+    toml = BUNDLE_TOML.replace("pcie_card = 1", "pcie_card = 2")
+    BmcDmController(_bundle(tmp_path, toml), log=False).connect()
+    assert _sdk().device_id == 2 and _sdk().serial_number == "SERIAL"
+    (cards / "bmc_mdrv1").unlink()
+    with pytest.raises(DMError, match="PCIe card 2 .* does not exist"):
+        BmcDmController(_bundle(tmp_path, toml), log=False).connect()
+    assert FakeBmcDm.instances[-1].serial_number is None
+
+
+def test_connect_leaves_the_card_alone_for_a_dummy_profile(tmp_path: Path) -> None:
+    """Check a dummy profile opens without selecting a card, even with one configured"""
+    BmcDmController(_bundle(tmp_path, profile=DUMMY_PROFILE), log=False).connect()
+    assert _sdk().device_id is None
+
+
+def test_two_configs_drive_two_mirrors(tmp_path: Path) -> None:
+    """Check two config folders give two controllers with their own profile, card and shape"""
+    controllers = []
+    for card in (1, 2):
+        folder = tmp_path / f"dm{card}"
+        folder.mkdir()
+        toml = BUNDLE_TOML.replace("pcie_card = 1", f"pcie_card = {card}")
+        controllers.append(BmcDmController(_bundle(folder, toml), log=False))
+    for dm in controllers:
+        dm.connect()
+    assert len(FakeBmcDm.instances) == 2
+    first, second = FakeBmcDm.instances[0], FakeBmcDm.instances[1]
+    assert (first.device_id, second.device_id) == (1, 2)
+    assert first.paths["profiles"] == str(tmp_path / "dm1" / "profiles")
+    assert second.paths["maps"] == str(tmp_path / "dm2")
+    controllers[0].set_vector(np.full(648, 0.5))
+    assert first.sent and not second.sent
+    assert (tmp_path / "dm1" / LAST_COMMAND_FILE).exists()
+    assert not (tmp_path / "dm2" / LAST_COMMAND_FILE).exists()
 
 
 def test_connect_needs_a_serial() -> None:
@@ -591,14 +775,20 @@ def test_set_flat(dm: BmcDmController, flat: np.ndarray) -> None:
         _bare_dm().set_flat()
 
 
-def test_sight_flat_is_clipped(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """Check the 0.9 peak of the Sight mean700 flat is clipped to 0.8"""
-    # Save the command in tmp_path, not in the repo's Sight bundle
+def test_sight_flats_apply_whole(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Check every Sight flat, BMC's included, is sent unclipped under the 0.98 maximum, and
+    a poke past it is clipped to 0.98"""
+    # Save the command in tmp_path, not in the repo's Sight folder
     config = replace(DMConfig.load(SIGHT_CONFIG), last_command_path=tmp_path / LAST_COMMAND_FILE)
     with BmcDmController(config, log=False) as dm:
         dm.connect()
-        assert dm.set_flat("mean700").max() == 0.8
-    assert "Clipped" in capsys.readouterr().out
+        for name, flat in config.flats.items():
+            np.testing.assert_array_equal(dm.set_flat(name), flat)
+        assert "Clipped" not in capsys.readouterr().out
+        peak = int(np.argmax(SIGHT_MAP.to_vector(config.flats["bmc_basic"])))
+        sent = dm.poke(actuators, 0.1, indices=peak, bias=config.flats["bmc_basic"])
+        assert sent.max() == SIGHT_MAXIMUM
+    assert f"Clipped 1 of 648 values to [0.0, {SIGHT_MAXIMUM}]" in capsys.readouterr().out
 
 
 def test_initialize_applies_default_flat_or_zero(config: DMConfig, flat: np.ndarray) -> None:
