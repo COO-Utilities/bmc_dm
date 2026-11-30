@@ -516,7 +516,8 @@ process or in two. Every PCIe config must name its card (`[sdk] pcie_card`): wit
 one, the SDK opens the next card by itself, starting from the first in every process, so
 a second process would drive the first mirror's card with the second mirror's profile.
 The driver also refuses a card whose device node (`/dev/bmc_mdrv<card - 1>`) does not
-exist, because the SDK silently ignores a card number above the number of cards.
+exist, because the SDK silently ignores a card number above the number of cards, and one
+this process cannot read and write, which the SDK would report as "No hardware found".
 
 ## 5. Controller reference
 
@@ -785,6 +786,14 @@ works:
 - **PCIe cards are picked by number.** `set_device_id()` before `open_dm()` selects one;
   without it, or with a number above the card count, the SDK takes the next card itself
   (section 4.7).
+- **A card the process cannot open looks absent.** The SDK counts cards by opening their
+  device nodes, so missing permissions end in "No PCIe DM devices were found" and "No
+  hardware found". Group membership applies to processes started after it was granted:
+  a tmux server that was already running keeps its old groups.
+- **Two numberings of the driver mode.** The profile's `hva` follows the SDK's numbering
+  (0 Camera Link, 1 S-driver, 2 KILO1024, 3 KILO2K, 4 KILO4K), which is what `open_dm`
+  writes to the card. BMC's `bmc_ltest -i` labels the card's mode from an older table, so
+  it shows mode 2 as `SD1024 ... Fiber S-Driver`.
 
 ## 10. The Sight config
 
@@ -796,6 +805,7 @@ works:
 | Mirror | BMC kilo-DM, serial `30CW009#052` |
 | Profile | `30CW009#052.dm`: PCIe, KILO driver over fiber, `maxv=295`, `vlim=248` (a command of 1 is 248 V), map `KILO648.map`, no calibration |
 | PCIe card | 1 |
+| Verified on hardware | 2026-11-30, SDK 4.1.3, Ubuntu 26.04, kernel `7.0.0-38-realtime`: connect on card 1, map load (1024 channels), 648 actuators, zero and disconnect, three times. No actuator motion tested yet |
 | Grid | 28 x 28, 648 actuators in a circle, numbered row by row (`ActuatorMap.circular(28)`), 80 edge actuators |
 | Soft limits | 0.0 to 0.98, that is up to 243 V of the 248 V `vlim` |
 | Default flat | `inst` |
@@ -875,6 +885,7 @@ SDK's own readback (`get_actuator_data()`) stays at zero.
 | `ConfigError: Profile ...: ...` | BMC's profile does not fit the config (section 1.3 lists the checks). Use the right profile or actuator map |
 | `ConfigError: SDK folder ... does not exist` | An `[sdk]` folder is wrong. Fix it, or leave it out to use the config folder |
 | `DMError: PCIe card N ... does not exist` | `[sdk] pcie_card` names a card the machine does not have. Check `ls /dev/bmc_mdrv*` (card 1 is `bmc_mdrv0`) |
+| `DMError: Cannot open PCIe card N ...` | The process is not in the device's group. Check `id -nG` against `ls -l /dev/bmc_mdrv0`; log in again after being added, and start a new tmux server (`tmux -L <name>`) instead of a session in one that was already running |
 | `Failed to open DM ...: Error opening file.` | The SDK did not find a file the profile names, or the serial passed to `connect()` has no profile in the folder |
 | `Failed to open DM ...: An invalid serial number was entered.` | The serial is not 11 characters. Check `[dm] serial_number` or the `connect()` argument |
 | `DM ... has N actuators, the ... actuator map has M` | The config does not match the mirror (or the profile). Use the right config |
