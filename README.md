@@ -1,7 +1,10 @@
 # bmc_dm
 
 Python driver for Boston Micromachines (BMC) deformable mirrors (DMs), built on BMC's
-DM-SDK and `hardware_device_base`. The quick start below takes you from the three mirror
+DM-SDK and `hardware_device_base`. Each mirror is one folder under `configs/`: a short
+TOML file with BMC's profile and map, the actuator map and the flats beside it. The SDK
+reads the profile and map from that folder, so one machine can drive several mirrors,
+one controller per config (section 4.7). The quick start below takes you from a mirror's
 files to a running mirror; everything after it is reference.
 
 ## Quick start
@@ -11,6 +14,7 @@ files to a running mirror; everything after it is reference.
 | File | What it is | Where it comes from |
 | --- | --- | --- |
 | `<serial>.dm`, e.g. `30CW009#052.dm` | The mirror's profile, read by BMC's SDK | BMC, with the mirror |
+| The `.map` the profile names, e.g. `KILO648.map` | Which driver channel feeds each actuator | BMC, with the mirror, unless the SDK ships it |
 | `actuator_map.txt` | Which actuator sits at which cell of the mirror's square grid | You; for BMC's circular kilo-DMs, generate it in step 3 |
 | A flat, e.g. `flat.npy` | The command that makes the mirror optically flat, as a square grid | Measured on your optical setup |
 
@@ -39,7 +43,6 @@ mkdir -p ~/src && tar xzf dm-sdk-4.1.3-ubuntu26.tar.gz -C ~/src
 cd ~/src/dm-sdk-4.1.3-ubuntu26
 ./build.sh                                     # PCIe: ./build.sh --pcie
 sudo ./install.sh                              # PCIe: sudo ./install.sh --pcie
-sudo cp /path/to/30CW009#052.dm "/opt/Boston Micromachines/Profiles/"
 ```
 
 For USB, unplug and replug the mirror's driver once so the new permissions apply.
@@ -57,14 +60,15 @@ echo "/opt/Boston Micromachines/lib/python3" \
 python -c "import bmc; print(bmc.BmcDm().version_string())"    # prints 4.1.3
 ```
 
-### Step 3: make the mirror's config bundle
+### Step 3: make the mirror's config folder
 
-A bundle is a folder with a short TOML file and the two other files beside it. (For the
-Sight mirror it already exists: use `configs/sight/sight.toml` and skip this step.)
+A config folder holds a short TOML file and every file for that mirror beside it. (For
+the Sight mirror it already exists: use `configs/sight/sight.toml` and skip this step.)
 
 ```bash
-mkdir -p configs/my_dm
-cp /path/to/flat.npy configs/my_dm/flat.npy
+mkdir -p configs/my_dm/flats
+cp /path/to/30CW009#052.dm /path/to/KILO648.map configs/my_dm/   # keep BMC's file names
+cp /path/to/flat.npy configs/my_dm/flats/flat.npy
 cp /path/to/actuator_map.txt configs/my_dm/actuator_map.txt
 ```
 
@@ -86,11 +90,14 @@ minimum = 0.0                   # no actuator is ever sent less than this
 maximum = 0.8                   # or more than this (the hardware range is 0 to 1)
 
 [flats]
-flat = "flat.npy"               # the only flat, so set_flat() and pokes use it
+flat = "flats/flat.npy"         # the only flat, so set_flat() and pokes use it
+
+[sdk]
+pcie_card = 1                   # PCIe only: the card the mirror is cabled to, from 1
 ```
 
-Check the bundle without touching the mirror; a problem raises `ConfigError` naming the
-file:
+Check the config without touching the mirror. It also decodes and checks BMC's profile
+against the actuator map and the folder; a problem raises `ConfigError` naming the file:
 
 ```bash
 python -c "from bmc_dm import BmcDmController; BmcDmController('configs/my_dm/my_dm.toml', log=False)"
@@ -135,43 +142,47 @@ dm.restore()  # send the previous session's last command again
 - **Actuators** are numbered from 0.
 - **Disconnecting zeroes the mirror**, and so does exiting Python: the mirror holds a
   shape only while it stays connected. Every command is saved as `last_command.npy` in
-  the bundle, so `restore()` can bring it back.
+  the config folder, so `restore()` can bring it back.
 - **The driver cannot measure the mirror**: `get_surface()` is what was commanded, not
   what the mirror does.
 - **Status:** `print(dm.status_report().summary())` shows whether the mirror is off,
   zeroed or holding a shape, and that shape's range (see
   [5.7](#57-status-logging-and-threads)).
 - **Errors:** `DMError` for the SDK or the connection, `ValueError` for bad input,
-  `ConfigError` for a bad bundle. See [troubleshooting](#12-troubleshooting) for fixes.
+  `ConfigError` for a bad config. See [troubleshooting](#12-troubleshooting) for fixes.
 - **No mirror yet?** [Section 11](#11-trying-it-without-a-mirror) runs everything on the
   SDK's dummy driver.
+- **Several mirrors?** One config folder each, one controller each
+  ([4.7](#47-several-mirrors-on-one-machine)).
 
 ## Reference
 
-1. [The three mirror files](#1-the-three-mirror-files)
+1. [The mirror's files](#1-the-mirrors-files)
 2. [Install](#2-install)
 3. [Concepts](#3-concepts)
-4. [Config bundle](#4-config-bundle)
+4. [Config folder](#4-config-folder)
 5. [Controller reference](#5-controller-reference)
 6. [Pattern functions](#6-pattern-functions)
 7. [ActuatorMap](#7-actuatormap)
 8. [Errors and logging](#8-errors-and-logging)
 9. [How the SDK behaves](#9-how-the-sdk-behaves)
-10. [The Sight bundle](#10-the-sight-bundle)
+10. [The Sight config](#10-the-sight-config)
 11. [Trying it without a mirror](#11-trying-it-without-a-mirror)
 12. [Troubleshooting](#12-troubleshooting)
 13. [Development](#13-development)
 
-## 1. The three mirror files
+## 1. The mirror's files
 
-Every mirror needs three files. Everything else is software (section 2) or settings in a
-short TOML file that ties the three together (section 4, or quick start step 3).
+Every mirror needs these files, all in its config folder. Everything else is software
+(section 2) or settings in a short TOML file that ties them together (section 4, or quick
+start step 3).
 
 | | File | What it says | Where it comes from | Where it goes | Needed? |
 | --- | --- | --- | --- | --- | --- |
 | 1 | `actuator_map.txt` | Which actuator sits at which cell of the mirror's square grid | Written once per mirror layout; BMC's circular kilo-DMs can be generated (below) | Bundle folder, beside the TOML | Yes |
-| 2 | Flat, e.g. `flat.npy` | The command that makes this mirror optically flat | Measured on your optical setup, e.g. with a wavefront sensor | Bundle folder, named in `[flats]` | For a flat mirror, yes; the driver also runs without one (pokes then start from zeros) |
-| 3 | Profile, `<serial>.dm`, e.g. `30CW009#052.dm` | The mirror and its driver electronics, for the SDK | BMC, with the mirror; one per serial number | SDK profiles folder, `/opt/Boston Micromachines/Profiles/` | Yes: `connect()` fails without it |
+| 2 | Flat, e.g. `flats/Sight_INST_flat.npy` | The command that makes this mirror optically flat | Measured on your optical setup, e.g. with a wavefront sensor | Config folder, named in `[flats]` | For a flat mirror, yes; the driver also runs without one (pokes then start from zeros) |
+| 3 | Profile, `<serial>.dm`, e.g. `30CW009#052.dm` | The mirror and its driver electronics, for the SDK | BMC, with the mirror; one per serial number | Config folder, beside the TOML | Yes: the config does not load without it |
+| 4 | BMC's channel map, e.g. `KILO648.map` | Which driver channel feeds each actuator, for the SDK | BMC, with the mirror (the SDK ships maps for its standard mirrors) | Config folder, beside the TOML | When the profile names one (every PCIe profile does) |
 
 ### 1.1 Actuator map
 
@@ -188,15 +199,14 @@ from bmc_dm import ActuatorMap
 np.savetxt("actuator_map.txt", ActuatorMap.circular(28).indices, fmt="%4d")
 ```
 
-Do not confuse it with the SDK's own `.map` files in `/opt/Boston Micromachines/Map`.
-Those map driver channels to actuators (the wiring), are installed with the SDK, and are
-used inside the SDK only.
+Do not confuse it with BMC's `.map` file (row 4). That one maps driver channels to
+actuators (the wiring) and is used inside the SDK only.
 
 ### 1.2 Flat
 
 A `side x side` numpy surface (`.npy`), or a vector of one value per actuator in BMC's
 text format (`.txt`), with values from 0 to 1. A flat belongs to one mirror on one
-optical setup, so measure it there. A bundle can hold several, each with a name;
+optical setup, so measure it there. A config can hold several, each with a name;
 the one named by `default_flat` (or the only one) is applied by `set_flat()` and is the
 base for every poke. Format in [section 4.4](#44-flats).
 
@@ -209,21 +219,25 @@ file is encoded (each byte XOR-ed with `0x83`); never edit it, but you can read 
 
 ```python
 from pathlib import Path
+from bmc_dm import Profile
 
-raw = Path("/opt/Boston Micromachines/Profiles/30CW009#052.dm").read_bytes()
-print(bytes(b if b == 0x0A else b ^ 0x83 for b in raw).decode())
+print(dict(Profile.read(Path("configs/sight/30CW009#052.dm")).entries))
 ```
 
-`type` is the interface (0 USB, 1 PCIe) and `size` the actuator count, which must match
-the actuator map. If BMC also supplied a `.map` file, copy it to
-`/opt/Boston Micromachines/Map/`. A calibration table (`.mat`) is not used by this driver.
+Loading a config reads the serial's profile and refuses it, before any hardware is
+touched, when it has a key the SDK does not know, a `type` other than USB (0), PCIe (1) or
+dummy (2), a `size` other than the actuator map's, a `vlim` above `maxv` (the DAC counts
+would overflow), a map or calibration file missing from the folder, or PCIe driver
+settings that disagree (the SDK only warns about those, then writes them to the card).
+A PCIe profile also needs `[sdk] pcie_card`. A calibration table, if BMC supplied one, goes
+in the config folder too; this driver does not use it otherwise.
 
 ## 2. Install
 
 The quick start's steps 1 and 2 in detail. You need:
 
 - the BMC DM-SDK, with its Python module `bmc`
-- your mirror's profile file (`<serial>.dm`), supplied by BMC with the mirror
+- your mirror's config folder, with BMC's profile (`<serial>.dm`) and map in it
 - Python 3.12 or newer, the same Python the SDK's module was built for
 - this driver, which pulls in numpy, `hardware_device_base` and optionally poppy
 
@@ -274,14 +288,9 @@ kernel 7.x. It replaces BMC's `.run` installer, which targets Ubuntu 18.04. The
    installs udev rules, so using the mirror needs no root access. Existing profiles are
    never overwritten.
 
-5. Add your mirror's files, keeping BMC's file names:
-
-   ```bash
-   sudo cp 30CW009#052.dm "/opt/Boston Micromachines/Profiles/"
-   sudo cp <calibration>.mat "/opt/Boston Micromachines/Calibration/"   # only if BMC supplied one
-   ```
-
-   For a USB driver, unplug and replug it once so the new udev permissions apply.
+5. Nothing of your mirror's goes into `/opt`: the driver points the SDK at the mirror's
+   config folder for its profile, map and calibration (section 4). For a USB driver,
+   unplug and replug it once so the new udev permissions apply.
 
 PCIe notes: the kernel module is built for the running kernel, so rerun
 `./build.sh --pcie && sudo ./install.sh --pcie` after every kernel update. If `modprobe`
@@ -317,13 +326,13 @@ python -c "from bmc_dm import BmcDmController; BmcDmController('configs/sight/si
 ```
 
 The first line loads the SDK without touching the mirror. The second loads and checks the
-Sight config bundle, also without hardware.
+Sight config folder, BMC's profile included, also without hardware.
 
 ## 3. Concepts
 
 **Commands are normalized.** Every actuator takes a value from 0 to 1, BMC's normalized
 range; the SDK converts it to a voltage using the mirror's profile. Every command is
-clipped to the bundle's soft limits (Sight: 0.0 to 0.8) before it is sent, and a warning
+clipped to the config's soft limits (Sight: 0.0 to 0.98) before it is sent, and a warning
 gives the number of values clipped.
 
 **Vectors and surfaces.** A command is either:
@@ -337,16 +346,16 @@ gives the number of values clipped.
 patterns can be drawn on the grid and sent in BMC's order. See
 [Actuator map](#43-actuator-map-actuator_maptxt).
 
-**Flats** are surfaces stored in the bundle that make the mirror optically flat. One of
+**Flats** are surfaces stored in the config folder that make the mirror optically flat. One of
 them is the *default flat*: `set_flat()` applies it, and pokes are made on top of it unless
 you pass another `bias`.
 
-**The last command** is saved in the bundle as `last_command.npy` after every command, and
+**The last command** is saved in the config folder as `last_command.npy` after every command, and
 loaded on the next `connect()`. It is the driver's memory of the mirror's shape across
 sessions, because the SDK can neither read the mirror back nor keep its shape after
 closing (see [How the SDK behaves](#9-how-the-sdk-behaves)).
 
-## 4. Config bundle
+## 4. Config folder
 
 ### 4.1 Layout
 
@@ -355,14 +364,16 @@ Everything for one mirror sits in one folder:
 ```
 configs/sight/
   sight.toml           settings (any name)
+  30CW009#052.dm       BMC's profile, named after the serial; read by the SDK from here
+  KILO648.map          BMC's channel map, named in the profile; read by the SDK from here
   actuator_map.txt     required, always this name
-  inst.npy  mean400.npy  ...   flats, named in the TOML
+  flats/Sight_INST_flat.npy  ...   flats, under the optical team's names, listed in the TOML
   last_command.npy     written by the driver (git-ignored)
 ```
 
 Load it by passing the TOML path to `BmcDmController` (or to `DMConfig.load`). The whole
-bundle is checked when it loads, before any hardware is touched; any problem raises
-`ConfigError` naming the file.
+folder is checked when it loads, BMC's profile included, before any hardware is touched;
+any problem raises `ConfigError` naming the file.
 
 ### 4.2 TOML reference
 
@@ -377,12 +388,11 @@ minimum = 0.0
 maximum = 0.8
 
 [flats]
-inst = "inst.npy"
-quick = "quick.npy"
+inst = "flats/Sight_INST_flat.npy"
+quick = "flats/SightDM_2024Oct4_QuickFlat.npy"
 
 [sdk]
-profiles_path = "/opt/Boston Micromachines/Profiles"
-maps_path = "/opt/Boston Micromachines/Map"
+pcie_card = 1
 
 [log]
 file = "logs/bmc_dm.log"
@@ -394,17 +404,20 @@ file = "logs/bmc_dm.log"
 | `[dm] serial_number` | string | no | none | BMC serial (11 characters); `connect("...")` overrides it, and one of the two is required |
 | `[dm] default_flat` | string | no | the only flat, if `[flats]` has exactly one | Flat used by `set_flat()`, `initialize()` and as the default bias; must be a name in `[flats]` |
 | `[limits] minimum`, `maximum` | number | yes | | Soft limits; `0 <= minimum < maximum <= 1` |
-| `[flats] <name>` | string | no | no flats | File beside the TOML: `.npy` surface or `.txt` vector (see 4.4) |
-| `[sdk] profiles_path` | string | no | the SDK's default (`/opt/Boston Micromachines/Profiles`) | Folder holding `<serial>.dm` |
-| `[sdk] maps_path` | string | no | the SDK's default (`/opt/Boston Micromachines/Map`) | Folder holding BMC's `.map` files |
-| `[log] file` | string | no | `bmc_dm.log` in the working folder | Log file; its folder is created if missing |
+| `[flats] <name>` | string | no | no flats | File in the config folder: `.npy` surface or `.txt` vector (see 4.4) |
+| `[sdk] profiles_path` | string | no | the TOML's folder | Folder holding `<serial>.dm` |
+| `[sdk] maps_path` | string | no | the TOML's folder | Folder holding the `.map` the profile names |
+| `[sdk] calibrations_path` | string | no | the TOML's folder | Folder holding the calibration the profile names, if any |
+| `[sdk] pcie_card` | integer | for a PCIe profile | none | The PCIe card the mirror's driver box is cabled to, counted from 1 (`/dev/bmc_mdrv0` is card 1) |
+| `[log] file` | string | no | `bmc_dm_<TOML name>.log` in the working folder | Log file; its folder is created if missing |
 
 Rules:
 
 - Unknown sections or keys, and values of the wrong type, are errors (catches typos).
 - Numbers may be written as integers (`maximum = 1`); booleans are not numbers.
 - Relative paths resolve against the TOML's folder; `~` expands to the home folder.
-- Leave out `[sdk]` with a standard SDK install.
+- Leave out the `[sdk]` folders when BMC's files sit beside the TOML. A folder that does
+  not exist is an error: the SDK would otherwise fall back to `/opt` without a word.
 
 ### 4.3 Actuator map (`actuator_map.txt`)
 
@@ -440,7 +453,7 @@ Row 0 of the file is row 0 of every surface. How that grid appears on a camera
 | `.txt` | A vector: `num_actuators` numbers in actuator order (BMC's text format), whitespace or newline separated |
 
 Flats are read-only once loaded. Values above the soft limits are clipped when applied
-(with a warning). To try a flat that is not in the bundle, load it yourself and send it:
+(with a warning). To try a flat that is not in the config, load it yourself and send it:
 `dm.set_surface(np.load("other_flat.npy"))`.
 
 ### 4.5 Last command (`last_command.npy`)
@@ -456,7 +469,7 @@ Flats are read-only once loaded. Values above the soft limits are clipped when a
 
 ### 4.6 Building a config in code
 
-`DMConfig` holds a loaded bundle and can also be built directly:
+`DMConfig` holds a loaded config and can also be built directly:
 
 ```python
 from pathlib import Path
@@ -469,17 +482,41 @@ config = DMConfig(
     serial_number="30CW009#052",  # optional
     flats={"inst": my_flat_surface},  # optional, name to surface
     default_flat="inst",  # optional, no automatic default here
-    sdk_profiles_path=None,  # optional Path
+    sdk_profiles_path=None,  # optional Path; None is the SDK's install, unchecked
     sdk_maps_path=None,  # optional Path
+    sdk_calibrations_path=None,  # optional Path
+    pcie_card=None,  # optional, from 1; required with a PCIe profile
     logfile="bmc_dm",  # ".log" is appended when missing
     last_command_path=Path("last_command.npy"),  # optional; None saves nothing
 )
 dm = BmcDmController(config)
 ```
 
-A config built this way saves no last command unless `last_command_path` is given.
-`dataclasses.replace` derives a variant of a loaded bundle, for example
+A config built this way saves no last command unless `last_command_path` is given, and
+checks a profile only when `serial_number` and `sdk_profiles_path` are both given.
+`dataclasses.replace` derives a variant of a loaded config, checked again, for example
 `replace(DMConfig.load("configs/sight/sight.toml"), last_command_path=None)`.
+
+### 4.7 Several mirrors on one machine
+
+Give each mirror its own config folder and each its own controller:
+
+```python
+from bmc_dm import BmcDmController
+
+sight = BmcDmController("configs/sight/sight.toml")
+kpic = BmcDmController("configs/kpic/kpic.toml")
+sight.connect()
+kpic.connect()
+```
+
+Each controller points the SDK at its own folder for the profile and map, opens its own
+PCIe card, saves its own `last_command.npy` and writes its own log. They can live in one
+process or in two. Every PCIe config must name its card (`[sdk] pcie_card`): without
+one, the SDK opens the next card by itself, starting from the first in every process, so
+a second process would drive the first mirror's card with the second mirror's profile.
+The driver also refuses a card whose device node (`/dev/bmc_mdrv<card - 1>`) does not
+exist, because the SDK silently ignores a card number above the number of cards.
 
 ## 5. Controller reference
 
@@ -491,17 +528,17 @@ dm = BmcDmController(config, log=True)
 
 | Argument | Meaning |
 | --- | --- |
-| `config` | Path to the bundle's TOML file (string or `Path`), or a `DMConfig` |
-| `log` | `True`: log to the console and the bundle's log file. `False`: print messages instead |
+| `config` | Path to the config's TOML file (string or `Path`), or a `DMConfig` |
+| `log` | `True`: log to the console and the config's log file. `False`: print messages instead |
 
-Creating a controller loads and checks the bundle only; it never touches the SDK.
+Creating a controller loads and checks the config only; it never touches the SDK.
 
 ### 5.1 Attributes
 
 | Attribute | Meaning |
 | --- | --- |
 | `dm.config` | The loaded `DMConfig`: `name`, `soft_limits`, `serial_number`, `flats` (name to surface), `default_flat`, paths |
-| `dm.actuator_map` | The bundle's `ActuatorMap` (section 7) |
+| `dm.actuator_map` | The config's `ActuatorMap` (section 7) |
 | `dm.flat` | The default flat surface (not applied), or `None` without one |
 | `dm.lock` | Reentrant lock held around every SDK call; hold it yourself to group calls (see 5.7) |
 
@@ -509,7 +546,7 @@ Creating a controller loads and checks the bundle only; it never touches the SDK
 
 | Method | What it does |
 | --- | --- |
-| `connect(serial_number=None)` | Opens the mirror (serial from the argument, else the bundle). Sets the SDK paths from `[sdk]`, checks that the mirror's actuator count matches the map, and loads `last_command.npy`. Sends no command |
+| `connect(serial_number=None)` | Opens the mirror (serial from the argument, else the config). Points the SDK at the config folder (or the `[sdk]` folders), selects the PCIe card for a PCIe profile, checks that the mirror's actuator count matches the map, and loads `last_command.npy`. Sends no command |
 | `disconnect()` | Closes the mirror. Sends no command, but the SDK zeroes the mirror as it closes. A second call only logs a warning |
 | `restore()` | Sends the last command again, typically right after `connect()`. Returns the applied surface |
 | `is_connected()` | `True` while connected |
@@ -529,7 +566,7 @@ returns the surface that was applied, after clipping. All of them need a connect
 | --- | --- |
 | `set_vector(vector)` | One value per actuator, in actuator order |
 | `set_surface(surface)` | A `side x side` surface; cells without an actuator are ignored |
-| `set_flat(name=None)` | A flat from the bundle, by default the default flat |
+| `set_flat(name=None)` | A flat from the config, by default the default flat |
 | `zero()` | 0 on every actuator |
 | `initialize()` | The default flat, or zeros without one; returns `True` and marks the DM initialized (`is_initialized()`) |
 | `poke(pattern, amplitude, *, bias=None, **pattern_args)` | `bias + amplitude x pattern` (see 5.4) |
@@ -701,7 +738,7 @@ row, column = np.argwhere(amap.indices == 390)[0]  # where actuator 390 sits
 | Exception | Raised for |
 | --- | --- |
 | `DMError` | SDK failures (with BMC's own message), commands or reads while not connected, a missing SDK, an actuator count mismatch |
-| `ConfigError` | An invalid bundle: TOML, actuator map or flat. Subclass of `ValueError`; the message names the file |
+| `ConfigError` | An invalid config: TOML, actuator map, flat, SDK folder or BMC's profile. Subclass of `ValueError`; the message names the file |
 | `ValueError` | Bad input: wrong shape, NaN or infinite values, unknown flat, bad routine arguments, no serial number |
 | `TypeError` | Non-integer actuator indices |
 
@@ -717,8 +754,8 @@ except DMError as error:
     print(f"DM failed: {error}")
 ```
 
-Logging (`log=True`, the default) writes to the console and to the bundle's log file
-(`[log] file`, else `bmc_dm.log` in the working folder). Messages include connects and
+Logging (`log=True`, the default) writes to the console and to the config's log file
+(`[log] file`, else `bmc_dm_<TOML name>.log` in the working folder). Messages include connects and
 disconnects, clipping warnings, loaded or ignored last commands, and all errors. The SDK
 also prints its own `DEBUG - ...` and `WARN - ...` lines to the console; they are normal.
 
@@ -741,37 +778,61 @@ works:
 - **Serial numbers are exactly 11 characters**, e.g. `30CW009#052`. Others fail with
   "An invalid serial number was entered."
 - **A missing profile** fails with "Error opening file." The SDK looks for
-  `<serial>.dm` in its profiles folder (`[sdk] profiles_path` to change it).
+  `<serial>.dm` in its profiles folder, which the driver sets to the config's folder;
+  loading the config already refuses a missing profile.
+- **Folders that do not exist are replaced** by the SDK's install folders under `/opt`,
+  without a message. The driver refuses them when the config loads.
+- **PCIe cards are picked by number.** `set_device_id()` before `open_dm()` selects one;
+  without it, or with a number above the card count, the SDK takes the next card itself
+  (section 4.7).
 
-## 10. The Sight bundle
+## 10. The Sight config
 
-`configs/sight/` describes the Sight testbed's mirror. Use it as the quick start's bundle:
+`configs/sight/` describes the Sight testbed's mirror. Use it as the quick start's config:
 `BmcDmController("configs/sight/sight.toml")`.
 
 | | |
 | --- | --- |
 | Mirror | BMC kilo-DM, serial `30CW009#052` |
+| Profile | `30CW009#052.dm`: PCIe, KILO driver over fiber, `maxv=295`, `vlim=248` (a command of 1 is 248 V), map `KILO648.map`, no calibration |
+| PCIe card | 1 |
 | Grid | 28 x 28, 648 actuators in a circle, numbered row by row (`ActuatorMap.circular(28)`), 80 edge actuators |
-| Soft limits | 0.0 to 0.8 |
+| Soft limits | 0.0 to 0.98, that is up to 243 V of the 248 V `vlim` |
 | Default flat | `inst` |
 
-| Flat | Original file |
-| --- | --- |
-| `inst` | `Sight_INST_flat.npy` |
-| `quick` | `SightDM_2024Oct4_QuickFlat.npy` |
-| `mean250`, `mean400`, `mean500`, `mean600`, `mean700` | `SightDM_2024Oct7_Mean250.npy` and so on |
+BMC's profile and map, and every flat in `flats/`, came from the mirror's previous
+Windows control computer (2026-11-30). The flats keep the names the optical team gave
+them; `sight.toml` gives each a short name for `set_flat()`.
 
-`mean700` peaks at 0.9, so applying it clips 623 of its 648 values to 0.8 and logs a
-warning; that is expected.
+| Name | File in `flats/` | Range |
+| --- | --- | --- |
+| `inst` | `Sight_INST_flat.npy` | 0.362 to 0.556 |
+| `quick` | `SightDM_2024Oct4_QuickFlat.npy` | up to 0.798 |
+| `mean250`, `mean400`, `mean500`, `mean600`, `mean700` | `SightDM_2024Oct7_Mean250.npy` and so on | means 0.25 to 0.70, peaks up to 0.900 |
+| `bmc_basic` | `30CW009#052_FLAT_MAP_COMMANDS.txt` | BMC's factory flat, 0.562 to 0.975 |
+| not listed | `flat_inst.txt`, `flat_500.txt` | `Sight_INST_flat` and `Mean500`, transposed |
+
+Every listed flat fits under the 0.98 maximum, BMC's factory flat included, so none is
+clipped when applied. `bmc_basic` is the old control code's name for BMC's flat; that code
+capped commands at 0.8, so on the old setup it was never applied whole. `flat_inst.txt` and
+`flat_500.txt` hold the same values as `Sight_INST_flat.npy` and
+`SightDM_2024Oct7_Mean500.npy` in transposed order: loaded as vectors, they would reach
+the mirror flipped across its diagonal. The old control code sent the `.npy` flats row by
+row, as this driver does, and they agree better with BMC's factory flat that way; the
+mirror's orientation test (`letter_f` on the camera) settles it.
 
 Actuator indices are counted from 0, as in the lab's original code. Patterns match that
 code exactly, except `letter_f`, which is centered on the grid.
 
+`bringup.toml` beside it is the config for bringing the mirror up on SIGHT: the same
+profile, map and flats, a 0.4 soft maximum and no default flat.
+
 ## 11. Trying it without a mirror
 
 The SDK has a dummy driver for software testing: a profile with `type=2` opens without
-hardware and accepts every command. Use it under a made-up serial and a separate
-profiles folder, so it can never be mistaken for the real mirror's profile:
+hardware, needs no map or card, and accepts every command. Use it under a made-up serial
+and a separate profiles folder, so it can never be mistaken for the real mirror's
+profile:
 
 ```python
 from dataclasses import replace
@@ -789,11 +850,12 @@ lines = ["type=2", "hva=0", "size=648", "maxv=300", "vlim=150", "map=", "inactiv
 
 config = replace(
     DMConfig.load("configs/sight/sight.toml"),
+    serial_number="DUMMY000648",
     sdk_profiles_path=profiles.resolve(),
-    last_command_path=None,  # keep the dry run out of the bundle's last_command.npy
+    last_command_path=None,  # keep the dry run out of the folder's last_command.npy
 )
 with BmcDmController(config) as dm:
-    dm.connect("DUMMY000648")
+    dm.connect()
     dm.set_flat()
     dm.poke(zernike, 0.1, noll=5)
 ```
@@ -809,9 +871,13 @@ SDK's own readback (`get_actuator_data()`) stays at zero.
 | `No module named 'bmc'` | The venv cannot see the SDK. Add the `.pth` file (section 2.2), or install the SDK (2.1) |
 | `libBMC.so.4: cannot open shared object file` | The SDK's libraries are not registered. Rerun `sudo ./install.sh`, or set `LD_LIBRARY_PATH="/opt/Boston Micromachines/lib"` |
 | `import bmc` crashes or reports an undefined symbol | Most likely the venv's Python differs from the one the SDK was built for. Create the venv with the system `python3` |
-| `Failed to open DM ...: Error opening file.` | No `<serial>.dm` in the profiles folder. Copy BMC's profile (2.1 step 5) or set `[sdk] profiles_path` |
+| `ConfigError: ... <serial>.dm: No such file` | No `<serial>.dm` in the config folder. Copy BMC's profile there, keeping its name |
+| `ConfigError: Profile ...: ...` | BMC's profile does not fit the config (section 1.3 lists the checks). Use the right profile or actuator map |
+| `ConfigError: SDK folder ... does not exist` | An `[sdk]` folder is wrong. Fix it, or leave it out to use the config folder |
+| `DMError: PCIe card N ... does not exist` | `[sdk] pcie_card` names a card the machine does not have. Check `ls /dev/bmc_mdrv*` (card 1 is `bmc_mdrv0`) |
+| `Failed to open DM ...: Error opening file.` | The SDK did not find a file the profile names, or the serial passed to `connect()` has no profile in the folder |
 | `Failed to open DM ...: An invalid serial number was entered.` | The serial is not 11 characters. Check `[dm] serial_number` or the `connect()` argument |
-| `DM ... has N actuators, the ... actuator map has M` | The bundle does not match the mirror (or the profile). Use the right bundle |
+| `DM ... has N actuators, the ... actuator map has M` | The config does not match the mirror (or the profile). Use the right config |
 | Opening a USB DM fails with a permissions or access error | udev rules not applied. Unplug and replug the driver after installing |
 | `ModuleNotFoundError: No module named 'poppy'` | Zernikes and turbulence need poppy: `pip install -e ".[zernike]"` |
 | `Clipped N of 648 values to [0.0, 0.8]` | The command went past the soft limits; the clipped command was sent. Lower the amplitude or bias |

@@ -1,0 +1,27 @@
+# Sight DM bring-up config: sight.toml with a lower ceiling and no default flat, sharing
+# its profile, map and flats. Bring-up scripts raise the maximum per step, never above
+# sight.toml's 0.98
+
+[dm]
+name = "Sight DM bring-up"
+serial_number = "30CW009#052"
+# No default_flat on purpose, so pokes start from zeros unless given a bias. Keep at least
+# two flats: a config with exactly one makes it the default
+
+[limits]
+minimum = 0.0
+maximum = 0.4
+
+[flats]
+# The same files as sight.toml
+inst = "flats/Sight_INST_flat.npy"               # peaks at 0.556
+quick = "flats/SightDM_2024Oct4_QuickFlat.npy"
+mean250 = "flats/SightDM_2024Oct7_Mean250.npy"
+mean400 = "flats/SightDM_2024Oct7_Mean400.npy"
+mean500 = "flats/SightDM_2024Oct7_Mean500.npy"
+mean600 = "flats/SightDM_2024Oct7_Mean600.npy"
+mean700 = "flats/SightDM_2024Oct7_Mean700.npy"   # peaks at 0.900
+bmc_basic = "flats/30CW009#052_FLAT_MAP_COMMANDS.txt"  # BMC's factory flat, peaks at 0.975
+
+[sdk]
+pcie_card = 1

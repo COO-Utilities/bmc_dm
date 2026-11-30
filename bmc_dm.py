@@ -1,12 +1,14 @@
 """Driver for Boston Micromachines (BMC) deformable mirrors over the BMC DM-SDK
 
-Each mirror is described by a config bundle: a TOML file with actuator_map.txt and the
-flats beside it (see DMConfig.load). Pattern functions build unit surfaces on an
-ActuatorMap; BmcDmController.poke() scales them onto a bias, by default the flat.
+Each mirror is described by one config folder: a TOML file with BMC's profile
+(<serial>.dm), the map it names, actuator_map.txt and the flats beside it (see
+DMConfig.load). The SDK reads the profile and map from that folder, so one machine can
+drive several mirrors, one controller per config. Pattern functions build unit surfaces
+on an ActuatorMap; BmcDmController.poke() scales them onto a bias, by default the flat.
 
 Hardware notes:
-    * Commands are normalized to the 0 to 1 hardware range and clipped to the soft
-      limits before they are sent.
+    * Commands are normalized to the 0 to 1 hardware range, where 1 is the profile's
+      vlim, and clipped to the soft limits before they are sent.
     * The SDK cannot read the mirror back: get_actuator_data() returns its own copy of
       the last command, which is zeros right after connect. The controller saves every
       command as last_command.npy beside the config and loads it on connect instead.
@@ -15,10 +17,13 @@ Hardware notes:
       restore() after connect() to put the saved shape back.
     * status_report() summarizes what was sent without calling the SDK.
     * Needs the BMC DM-SDK Python module ``bmc`` (installed under
-      /opt/Boston Micromachines/lib/python3) and the DM's profile from
-      BMC. Zernikes need poppy (the zernike extra).
+      /opt/Boston Micromachines/lib/python3). Zernikes need poppy (the zernike extra).
 """
 
+# One module on purpose, so the driver installs and reads as a single file
+# pylint: disable=too-many-lines
+
+import sys
 import threading
 import time
 import tomllib
@@ -45,6 +50,11 @@ NO_ACTUATOR: Final = -1
 ACTUATOR_MAP_FILE: Final = "actuator_map.txt"
 LAST_COMMAND_FILE: Final = "last_command.npy"
 DEFAULT_LOGFILE: Final = "bmc_dm"
+PROFILE_SUFFIX: Final = ".dm"
+# BMC profiles are text with every byte XOR-ed with this key
+PROFILE_KEY: Final = 0x83
+# A PCIe card's device node, counted from 0 while the SDK counts cards from 1
+PCIE_DEVICE: Final = "/dev/bmc_mdrv{}"
 
 # Expected type of every config key; [flats] takes any name with a file name
 _CONFIG_SCHEMA: Final[Mapping[str, Mapping[str, type]]] = MappingProxyType(
@@ -52,10 +62,39 @@ _CONFIG_SCHEMA: Final[Mapping[str, Mapping[str, type]]] = MappingProxyType(
         "dm": {"name": str, "serial_number": str, "default_flat": str},
         "limits": {"minimum": float, "maximum": float},
         "flats": {},
-        "sdk": {"profiles_path": str, "maps_path": str},
+        "sdk": {
+            "profiles_path": str,
+            "maps_path": str,
+            "calibrations_path": str,
+            "pcie_card": int,
+        },
         "log": {"file": str},
     }
 )
+
+# Every key the SDK's read_profile() understands (BMCCore/bmcdmprofile.cpp)
+_PROFILE_KEYS: Final = frozenset(
+    [
+        "type",
+        "size",
+        "maxv",
+        "hva",
+        "use_fiber",
+        "use_CL",
+        "burst_mode",
+        "fiber_mode",
+        "vlim",
+        "map",
+        "calibration",
+        "inactive",
+        "driver_sn",
+    ]
+)
+# HVATYPES in BMC_PCIeApi.h: 0 Camera Link, 1 S-driver, 2 to 4 kilo drivers, which take
+# their data over fiber in kilo mode
+_CAMERA_LINK: Final = "0"
+_S_DRIVER: Final = "1"
+_KILO_TYPES: Final = frozenset({"2", "3", "4"})
 
 # KPIC's F as (row start, row stop, column start, column stop) on the 34-wide kilo-DM,
 # where it is centered; other grids scale it so it stays centered
@@ -75,7 +114,7 @@ class DMError(Exception):
 
 
 class ConfigError(ValueError):
-    """Raised when a config bundle or one of its files is invalid"""
+    """Raised when a config folder or one of its files is invalid"""
 
 
 def _read_only[T: np.generic](array: NDArray[T]) -> NDArray[T]:
@@ -153,15 +192,128 @@ class ActuatorMap:
         return values.reshape(-1)[self._cells]
 
 
+class DriverType(StrEnum):
+    """A profile's type: how the SDK reaches the mirror's driver box"""
+
+    USB = "0"
+    PCIE = "1"
+    DUMMY = "2"
+
+
+@dataclass(frozen=True)
+class Profile:
+    """BMC's profile for one mirror (<serial>.dm), decoded: the settings the SDK opens it with"""
+
+    entries: Mapping[str, str]
+
+    @classmethod
+    def read(cls, path: Path) -> Self:
+        """Decode a profile as the SDK does
+
+        :raises ConfigError: if it cannot be read or has a key the SDK does not know
+        """
+        try:
+            raw_lines = path.read_bytes().split(b"\n")
+        except OSError as error:
+            raise ConfigError(f"Profile {path}: {error}") from error
+        entries = {}
+        for raw in raw_lines:
+            # The SDK drops a trailing carriage return before unscrambling
+            line = bytes(byte ^ PROFILE_KEY for byte in raw.removesuffix(b"\r")).decode("latin-1")
+            if line:
+                key, _, value = line.partition("=")
+                entries[key] = value
+        if unknown := sorted(entries.keys() - _PROFILE_KEYS):
+            raise ConfigError(f"Profile {path} has keys the SDK does not know: {unknown}")
+        return cls(MappingProxyType(entries))
+
+    @property
+    def driver_type(self) -> str:
+        """Return the type entry, a DriverType value in a valid profile"""
+        return self.entries.get("type", "")
+
+    def number(self, key: str) -> float:
+        """Return a numeric entry, NaN if it is missing or not a number"""
+        try:
+            return float(self.entries[key])
+        except (KeyError, ValueError):
+            return float("nan")
+
+    def flag(self, key: str) -> bool:
+        """Return whether an on/off entry is 1"""
+        return self.entries.get(key) == "1"
+
+
+def _profile_problems(profile: Profile, config: "DMConfig") -> list[str]:
+    """Return what in a profile the SDK would accept but should not
+
+    The SDK only warns about driver settings that disagree, then writes them to the card;
+    a vlim above maxv overflows the DAC counts; a missing map fails open_dm after the
+    card is opened.
+    """
+    entries = profile.entries
+    maxv, vlim = profile.number("maxv"), profile.number("vlim")
+    hva, map_name, calibration = (entries.get(key, "") for key in ("hva", "map", "calibration"))
+    fiber, camera_link, kilo_mode = (
+        profile.flag(key) for key in ("use_fiber", "use_CL", "fiber_mode")
+    )
+    pcie = profile.driver_type == DriverType.PCIE
+    actuator_count = config.actuator_map.num_actuators
+    checks = (
+        (
+            profile.driver_type in set(DriverType),
+            f"type {profile.driver_type!r} is not USB (0), PCIe (1) or dummy (2)",
+        ),
+        (
+            profile.number("size") == actuator_count,
+            f"size {entries.get('size')!r} is not the actuator map's {actuator_count}",
+        ),
+        (0 < vlim <= maxv, f"vlim {vlim} must be above 0 and at most maxv {maxv}"),
+        (not pcie or bool(map_name), "a PCIe profile must name a map"),
+        (
+            _in_folder(config.sdk_maps_path, map_name),
+            f"map {map_name!r} is not in {config.sdk_maps_path}",
+        ),
+        (
+            _in_folder(config.sdk_calibrations_path, calibration),
+            f"calibration {calibration!r} is not in {config.sdk_calibrations_path}",
+        ),
+        (
+            not pcie or config.pcie_card is not None,
+            "a PCIe profile needs [sdk] pcie_card, or the SDK picks a card by itself",
+        ),
+        (
+            not pcie or hva in _KILO_TYPES | {_CAMERA_LINK, _S_DRIVER},
+            f"hva {hva!r} is not one of BMC's types 0 to 4",
+        ),
+        (not pcie or fiber != camera_link, "exactly one of use_fiber and use_CL must be 1"),
+        (
+            not pcie or hva not in _KILO_TYPES or (fiber and kilo_mode),
+            "a kilo driver needs use_fiber=1 and fiber_mode=1",
+        ),
+        (not pcie or hva != _S_DRIVER or not kilo_mode, "an S-driver must not set fiber_mode=1"),
+        (not pcie or hva != _CAMERA_LINK or camera_link, "a Camera Link driver needs use_CL=1"),
+    )
+    return [message for passed, message in checks if not passed]
+
+
+def _in_folder(folder: Path | None, name: str) -> bool:
+    """Return whether a file the profile names is in its folder, if both are known"""
+    return folder is None or not name or (folder / name).is_file()
+
+
 # One field per config setting, so the record mirrors the TOML file
 @dataclass(frozen=True, eq=False)
 class DMConfig:  # pylint: disable=too-many-instance-attributes
-    """Everything needed to drive one DM; read a bundle with load()
+    """Everything needed to drive one DM; read a config folder with load()
 
     Flats are read-only surfaces on the actuator map's grid. With last_command_path set,
-    the controller saves every command there and loads it on connect.
+    the controller saves every command there and loads it on connect. With a serial and
+    a profiles folder, the serial's profile is read and checked into profile; SDK folders
+    left as None mean the SDK's install, where nothing is checked.
 
-    :raises ConfigError: if the soft limits, flats or default flat are invalid
+    :raises ConfigError: if the soft limits, flats, default flat, SDK folders or profile
+        are invalid
     """
 
     name: str
@@ -172,11 +324,14 @@ class DMConfig:  # pylint: disable=too-many-instance-attributes
     default_flat: str | None = None
     sdk_profiles_path: Path | None = None
     sdk_maps_path: Path | None = None
+    sdk_calibrations_path: Path | None = None
+    pcie_card: int | None = None
     logfile: str = DEFAULT_LOGFILE
     last_command_path: Path | None = None
+    profile: Profile | None = field(init=False, default=None)
 
     def __post_init__(self) -> None:
-        """Check the limits and flats, and store the flats as read-only surfaces"""
+        """Check every setting, store the flats as read-only surfaces, read the profile"""
         minimum, maximum = self.soft_limits
         if not HARDWARE_MIN <= minimum < maximum <= HARDWARE_MAX:
             raise ConfigError(
@@ -193,16 +348,36 @@ class DMConfig:  # pylint: disable=too-many-instance-attributes
         object.__setattr__(self, "flats", MappingProxyType(flats))
         if self.default_flat is not None and self.default_flat not in flats:
             raise ConfigError(f"Default flat {self.default_flat!r} is not in {sorted(flats)}")
+        if self.pcie_card is not None and self.pcie_card < 1:
+            raise ConfigError(f"pcie_card counts from 1, got {self.pcie_card}")
+        for folder in (self.sdk_profiles_path, self.sdk_maps_path, self.sdk_calibrations_path):
+            # The SDK would quietly fall back to its install instead
+            if folder is not None and not folder.is_dir():
+                raise ConfigError(f"SDK folder {folder} does not exist")
+        object.__setattr__(self, "profile", self._read_profile())
+
+    def _read_profile(self) -> Profile | None:
+        """Read and check the serial's profile, if there is a serial and a profiles folder"""
+        if self.serial_number is None or self.sdk_profiles_path is None:
+            return None
+        profile = Profile.read(self.sdk_profiles_path / f"{self.serial_number}{PROFILE_SUFFIX}")
+        if problems := _profile_problems(profile, self):
+            raise ConfigError(f"Profile {self.serial_number}: {'; '.join(problems)}")
+        return profile
 
     @classmethod
     def load(cls, path: str | Path) -> Self:
-        """Read a bundle: a TOML file with actuator_map.txt and its flats beside it
+        """Read a config folder: a TOML file with actuator_map.txt, its flats, BMC's profile
+        and the map it names beside it
 
-        File names in the TOML resolve against its folder. With a single flat and no
+        File names in the TOML resolve against its folder. The SDK reads profiles, maps and
+        calibrations from that folder unless [sdk] names others. With a single flat and no
         default_flat, that flat is the default. The last command is saved beside the TOML
-        as last_command.npy.
+        as last_command.npy, and the log defaults to bmc_dm_<TOML name>.log in the working
+        folder.
 
-        :raises ConfigError: if the TOML, the actuator map or a flat is missing or invalid
+        :raises ConfigError: if the TOML, the actuator map, a flat or the profile is
+            missing or invalid
         """
         source = Path(path).expanduser()
         folder = source.resolve().parent
@@ -226,9 +401,13 @@ class DMConfig:  # pylint: disable=too-many-instance-attributes
                     for name, file in flat_files.items()
                 },
                 default_flat=dm.get("default_flat", only_flat),
-                sdk_profiles_path=_resolve(folder, sdk.get("profiles_path")),
-                sdk_maps_path=_resolve(folder, sdk.get("maps_path")),
-                logfile=str(_resolve(folder, log.get("file")) or DEFAULT_LOGFILE),
+                sdk_profiles_path=_resolve(folder, sdk.get("profiles_path", ".")),
+                sdk_maps_path=_resolve(folder, sdk.get("maps_path", ".")),
+                sdk_calibrations_path=_resolve(folder, sdk.get("calibrations_path", ".")),
+                pcie_card=sdk.get("pcie_card"),
+                logfile=str(
+                    _resolve(folder, log.get("file")) or f"{DEFAULT_LOGFILE}_{source.stem}"
+                ),
                 last_command_path=folder / LAST_COMMAND_FILE,
             )
         except (OSError, EOFError, ValueError) as error:
@@ -247,8 +426,9 @@ def _check_schema(document: Mapping[str, object]) -> None:
             if expected is None:
                 raise ConfigError(f"unknown key {key!r} in [{section}]")
             # TOML integers count as numbers, booleans do not
-            number = expected is float and isinstance(value, int) and not isinstance(value, bool)
-            if not (isinstance(value, expected) or number):
+            boolean = isinstance(value, bool)
+            number = expected is float and isinstance(value, int) and not boolean
+            if boolean or not (isinstance(value, expected) or number):
                 raise ConfigError(f"[{section}] {key} must be a {expected.__name__}")
     limits = document.get("limits")
     if not isinstance(limits, dict) or not {"minimum", "maximum"} <= limits.keys():
@@ -448,21 +628,21 @@ def _max_neighbor_step(actuator_map: ActuatorMap, vector: FloatArray) -> float:
 class BmcDmController(HardwareDeviceBase):  # type: ignore[misc]
     """Control a BMC deformable mirror through the BMC DM-SDK
 
-    Build from a config bundle, then connect(). connect() and disconnect() send no
+    Build from a config folder, then connect(). connect() and disconnect() send no
     commands; every command is checked (shape, finite values) and clipped to the soft
     limits before it reaches the SDK.
 
     Errors raise: DMError for SDK and connection failures, ValueError or TypeError for
-    bad input, ConfigError for a bad bundle. Controller errors are also reported
+    bad input, ConfigError for a bad config. Controller errors are also reported
     through report_error.
     """
 
     def __init__(self, config: str | Path | DMConfig, *, log: bool = True) -> None:
-        """Load the config bundle; no hardware access until connect()
+        """Load the config; no hardware access until connect()
 
-        :param config: path to the bundle's TOML file, or a DMConfig
+        :param config: path to the config's TOML file, or a DMConfig
         :param log: log to the console and the config's log file if True, otherwise print
-        :raises ConfigError: if the bundle is invalid
+        :raises ConfigError: if the config is invalid
         """
         self.config = config if isinstance(config, DMConfig) else DMConfig.load(config)
         if log:
@@ -507,7 +687,8 @@ class BmcDmController(HardwareDeviceBase):  # type: ignore[misc]
         to the SDK's readback without one. Call restore() to send it again.
 
         :param serial_number: DM serial, defaults to the config's serial
-        :raises DMError: if already connected, the SDK fails, or the actuator count differs
+        :raises DMError: if already connected, the PCIe card is missing, the SDK fails, or
+            the actuator count differs
         :raises ValueError: if there is no serial number
         """
         serial = serial_number or self.config.serial_number
@@ -531,6 +712,11 @@ class BmcDmController(HardwareDeviceBase):  # type: ignore[misc]
                 self._check(device, device.set_profiles_path(str(profiles)), f"set {profiles}")
             if (maps := self.config.sdk_maps_path) is not None:
                 self._check(device, device.set_maps_path(str(maps)), f"set {maps}")
+            if (calibrations := self.config.sdk_calibrations_path) is not None:
+                self._check(
+                    device, device.set_calibrations_path(str(calibrations)), f"set {calibrations}"
+                )
+            self._select_card(device)
             self._check(device, device.open_dm(serial), f"open DM {serial}")
             if (count := device.num_actuators()) != self.actuator_map.num_actuators:
                 device.close_dm()
@@ -864,6 +1050,22 @@ class BmcDmController(HardwareDeviceBase):  # type: ignore[misc]
         if array.shape != shape:
             self._reject(f"{label} has shape {array.shape}, expected {shape}")
         return array
+
+    def _select_card(self, device: Any) -> None:
+        """Point the SDK at the config's PCIe card, unless the profile is not PCIe
+
+        Without a card the SDK opens the next one by itself, starting from the first in
+        every process, and it ignores a card number above the number of cards.
+
+        :raises DMError: if the card's device node does not exist
+        """
+        card, profile = self.config.pcie_card, self.config.profile
+        if card is None or (profile is not None and profile.driver_type != DriverType.PCIE):
+            return
+        node = Path(PCIE_DEVICE.format(card - 1))
+        if sys.platform == "linux" and not node.exists():
+            self._raise_dm_error(f"PCIe card {card} ({node}) does not exist")
+        self._check(device, device.set_device_id(card), f"select PCIe card {card}")
 
     def _check(self, device: Any, status: int, action: str) -> None:
         """Raise DMError with BMC's message if an SDK call did not return NO_ERR"""
