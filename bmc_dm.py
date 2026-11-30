@@ -23,6 +23,7 @@ Hardware notes:
 # One module on purpose, so the driver installs and reads as a single file
 # pylint: disable=too-many-lines
 
+import os
 import sys
 import threading
 import time
@@ -1057,15 +1058,34 @@ class BmcDmController(HardwareDeviceBase):  # type: ignore[misc]
         Without a card the SDK opens the next one by itself, starting from the first in
         every process, and it ignores a card number above the number of cards.
 
-        :raises DMError: if the card's device node does not exist
+        :raises DMError: if the card's device node does not exist or cannot be opened
         """
         card, profile = self.config.pcie_card, self.config.profile
         if card is None or (profile is not None and profile.driver_type != DriverType.PCIE):
             return
-        node = Path(PCIE_DEVICE.format(card - 1))
-        if sys.platform == "linux" and not node.exists():
-            self._raise_dm_error(f"PCIe card {card} ({node}) does not exist")
+        if sys.platform == "linux":
+            self._check_card_node(card)
         self._check(device, device.set_device_id(card), f"select PCIe card {card}")
+
+    def _check_card_node(self, card: int) -> None:
+        """Raise DMError unless the card's device node exists and this process can open it
+
+        The SDK reports both as "No hardware found", which points at the card instead of
+        at the permissions.
+        """
+        # grp exists only on Unix, and this check runs only on Linux
+        import grp  # pylint: disable=import-outside-toplevel
+
+        node = Path(PCIE_DEVICE.format(card - 1))
+        if not node.exists():
+            self._raise_dm_error(f"PCIe card {card} ({node}) does not exist")
+        if not os.access(node, os.R_OK | os.W_OK):
+            group = grp.getgrgid(node.stat().st_gid).gr_name
+            self._raise_dm_error(
+                f"Cannot open PCIe card {card} ({node}): this process needs read and write "
+                f"access, normally through the group {group!r}. A process started before the "
+                "user joined it, such as an older tmux server, keeps its old groups"
+            )
 
     def _check(self, device: Any, status: int, action: str) -> None:
         """Raise DMError with BMC's message if an SDK call did not return NO_ERR"""

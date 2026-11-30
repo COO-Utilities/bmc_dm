@@ -3,6 +3,7 @@
 # One test module for the one-module driver
 # pylint: disable=too-many-lines
 
+import os
 import sys
 import threading
 import types
@@ -542,6 +543,20 @@ def test_connect_selects_the_pcie_card(tmp_path: Path, cards: Path) -> None:
     (cards / "bmc_mdrv1").unlink()
     with pytest.raises(DMError, match="PCIe card 2 .* does not exist"):
         BmcDmController(_bundle(tmp_path, toml), log=False).connect()
+    assert FakeBmcDm.instances[-1].serial_number is None
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can open any device node")
+def test_connect_refuses_a_card_it_cannot_open(tmp_path: Path, cards: Path) -> None:
+    """Check a card node without read and write access is refused, naming its group, before
+    the SDK opens anything"""
+    node = cards / "bmc_mdrv0"
+    node.chmod(0)
+    try:
+        with pytest.raises(DMError, match=r"Cannot open PCIe card 1 .* the group '\w"):
+            BmcDmController(_bundle(tmp_path), log=False).connect()
+    finally:
+        node.chmod(0o600)
     assert FakeBmcDm.instances[-1].serial_number is None
 
 
