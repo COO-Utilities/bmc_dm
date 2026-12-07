@@ -1,10 +1,11 @@
 """Driver for Boston Micromachines (BMC) deformable mirrors over the BMC DM-SDK
 
 Each mirror is described by one config folder: a TOML file with BMC's profile
-(<serial>.dm), the map it names, actuator_map.txt and the flats beside it (see
-DMConfig.load). The SDK reads the profile and map from that folder, so one machine can
-drive several mirrors, one controller per config. Pattern functions build unit surfaces
-on an ActuatorMap; BmcDmController.poke() scales them onto a bias, by default the flat.
+(<serial>.dm), the map it names, actuator_map.txt, the flats and a shapes/ folder beside
+it (see DMConfig.load). The SDK reads the profile and map from that folder, so one
+machine can drive several mirrors, one controller per config. Pattern functions build
+unit surfaces on an ActuatorMap; BmcDmController.poke() scales them onto a bias, by
+default the flat.
 
 Hardware notes:
     * Commands are normalized to the 0 to 1 hardware range, where 1 is the profile's
@@ -50,6 +51,8 @@ HARDWARE_MAX: Final = 1.0
 NO_ACTUATOR: Final = -1
 ACTUATOR_MAP_FILE: Final = "actuator_map.txt"
 LAST_COMMAND_FILE: Final = "last_command.npy"
+SHAPES_FOLDER: Final = "shapes"
+SHAPE_SUFFIXES: Final = (".npy", ".txt")
 DEFAULT_LOGFILE: Final = "bmc_dm"
 PROFILE_SUFFIX: Final = ".dm"
 # BMC profiles are text with every byte XOR-ed with this key
@@ -308,10 +311,11 @@ def _in_folder(folder: Path | None, name: str) -> bool:
 class DMConfig:  # pylint: disable=too-many-instance-attributes
     """Everything needed to drive one DM; read a config folder with load()
 
-    Flats are read-only surfaces on the actuator map's grid. With last_command_path set,
-    the controller saves every command there and loads it on connect. With a serial and
-    a profiles folder, the serial's profile is read and checked into profile; SDK folders
-    left as None mean the SDK's install, where nothing is checked.
+    Flats are read-only surfaces on the actuator map's grid. Shapes are files in
+    shapes_path, read only when asked for, so the folder can grow without a config change.
+    With last_command_path set, the controller saves every command there and loads it on
+    connect. With a serial and a profiles folder, the serial's profile is read and checked
+    into profile; SDK folders left as None mean the SDK's install, where nothing is checked.
 
     :raises ConfigError: if the soft limits, flats, default flat, SDK folders or profile
         are invalid
@@ -329,6 +333,7 @@ class DMConfig:  # pylint: disable=too-many-instance-attributes
     pcie_card: int | None = None
     logfile: str = DEFAULT_LOGFILE
     last_command_path: Path | None = None
+    shapes_path: Path | None = None
     profile: Profile | None = field(init=False, default=None)
 
     def __post_init__(self) -> None:
@@ -357,6 +362,24 @@ class DMConfig:  # pylint: disable=too-many-instance-attributes
                 raise ConfigError(f"SDK folder {folder} does not exist")
         object.__setattr__(self, "profile", self._read_profile())
 
+    def shape_files(self) -> dict[str, Path]:
+        """Return the .npy and .txt files in shapes_path by name (file name without suffix)
+
+        A missing folder has no shapes.
+
+        :raises ConfigError: if two files share a name
+        """
+        if self.shapes_path is None or not self.shapes_path.is_dir():
+            return {}
+        files: dict[str, Path] = {}
+        for path in sorted(self.shapes_path.iterdir()):
+            if path.suffix not in SHAPE_SUFFIXES or not path.is_file():
+                continue
+            if path.stem in files:
+                raise ConfigError(f"Shapes {files[path.stem].name} and {path.name} share a name")
+            files[path.stem] = path
+        return files
+
     def _read_profile(self) -> Profile | None:
         """Read and check the serial's profile, if there is a serial and a profiles folder"""
         if self.serial_number is None or self.sdk_profiles_path is None:
@@ -373,9 +396,9 @@ class DMConfig:  # pylint: disable=too-many-instance-attributes
 
         File names in the TOML resolve against its folder. The SDK reads profiles, maps and
         calibrations from that folder unless [sdk] names others. With a single flat and no
-        default_flat, that flat is the default. The last command is saved beside the TOML
-        as last_command.npy, and the log defaults to bmc_dm_<TOML name>.log in the working
-        folder.
+        default_flat, that flat is the default. Shapes are read from shapes/ beside the TOML.
+        The last command is saved beside the TOML as last_command.npy, and the log defaults
+        to bmc_dm_<TOML name>.log in the working folder.
 
         :raises ConfigError: if the TOML, the actuator map, a flat or the profile is
             missing or invalid
@@ -398,7 +421,7 @@ class DMConfig:  # pylint: disable=too-many-instance-attributes
                 soft_limits=(float(limits["minimum"]), float(limits["maximum"])),
                 serial_number=dm.get("serial_number"),
                 flats={
-                    name: _read_flat(folder / file, actuator_map)
+                    name: read_shape(folder / file, actuator_map)
                     for name, file in flat_files.items()
                 },
                 default_flat=dm.get("default_flat", only_flat),
@@ -410,6 +433,7 @@ class DMConfig:  # pylint: disable=too-many-instance-attributes
                     _resolve(folder, log.get("file")) or f"{DEFAULT_LOGFILE}_{source.stem}"
                 ),
                 last_command_path=folder / LAST_COMMAND_FILE,
+                shapes_path=folder / SHAPES_FOLDER,
             )
         except (OSError, EOFError, ValueError) as error:
             raise ConfigError(f"{source}: {error}") from error
@@ -441,17 +465,39 @@ def _resolve(folder: Path, name: str | None) -> Path | None:
     return None if name is None else folder / Path(name).expanduser()
 
 
-def _read_flat(path: Path, actuator_map: ActuatorMap) -> FloatArray:
-    """Read a .npy surface, or a BMC .txt vector in actuator order"""
+def read_shape(path: str | Path, actuator_map: ActuatorMap) -> FloatArray:
+    """Read a flat or shape file as a surface on actuator_map's grid
+
+    A .npy file holds a surface or one value per actuator in command vector order; a .txt
+    file holds one value per actuator (BMC's format). Values are not checked against any
+    limit; the controller clips what it sends.
+
+    :raises ValueError: for another suffix, an unreadable file, the wrong size or a value
+        that is not finite
+    """
+    source = Path(path).expanduser()
     try:
-        match path.suffix:
+        match source.suffix:
             case ".npy":
-                return np.asarray(np.load(path), dtype=np.float64)
+                values = np.asarray(np.load(source), dtype=np.float64)
             case ".txt":
-                return actuator_map.to_surface(np.loadtxt(path, ndmin=1))
+                values = np.loadtxt(source, ndmin=1)
+            case _:
+                raise ValueError(f"must be one of {', '.join(SHAPE_SUFFIXES)}")
+        if source.suffix == ".npy" and values.shape == actuator_map.shape:
+            surface = values
+        elif values.shape == (actuator_map.num_actuators,):
+            surface = actuator_map.to_surface(values)
+        else:
+            raise ValueError(
+                f"expected {actuator_map.num_actuators} values or, in a .npy file, a "
+                f"{actuator_map.shape} surface; got shape {values.shape}"
+            )
+        if not np.isfinite(surface).all():
+            raise ValueError("holds NaN or infinite values")
     except (OSError, EOFError, ValueError) as error:
-        raise ConfigError(f"Flat {path}: {error}") from error
-    raise ConfigError(f"Flat {path} must be .npy or .txt")
+        raise ValueError(f"Shape {source}: {error}") from error
+    return surface
 
 
 def actuators(actuator_map: ActuatorMap, indices: int | Sequence[int]) -> FloatArray:
@@ -709,24 +755,14 @@ class BmcDmController(HardwareDeviceBase):  # type: ignore[misc]
             saved = self._read_saved_command()
             device = bmc.BmcDm()
             self._no_error = bmc.NO_ERR
-            if (profiles := self.config.sdk_profiles_path) is not None:
-                self._check(device, device.set_profiles_path(str(profiles)), f"set {profiles}")
-            if (maps := self.config.sdk_maps_path) is not None:
-                self._check(device, device.set_maps_path(str(maps)), f"set {maps}")
-            if (calibrations := self.config.sdk_calibrations_path) is not None:
-                self._check(
-                    device, device.set_calibrations_path(str(calibrations)), f"set {calibrations}"
-                )
-            self._select_card(device)
-            self._check(device, device.open_dm(serial), f"open DM {serial}")
-            if (count := device.num_actuators()) != self.actuator_map.num_actuators:
+            self._open(device, serial)
+            try:
+                last_command = self._read_back(device) if saved is None else saved
+            except DMError:
                 device.close_dm()
-                self._raise_dm_error(
-                    f"DM {serial} has {count} actuators, the {self.config.name} actuator map "
-                    f"has {self.actuator_map.num_actuators}"
-                )
+                raise
             self._device = device
-            self._last_command = self._read_reply() if saved is None else saved
+            self._last_command = last_command
             self._last_command_at = None
             self._set_connected(True)
         self.report_info(
@@ -824,6 +860,26 @@ class BmcDmController(HardwareDeviceBase):  # type: ignore[misc]
         if flat_name is None or flat_name not in self.config.flats:
             self._reject(f"No flat {flat_name!r}; the config has {sorted(self.config.flats)}")
         return self.set_surface(self.config.flats[flat_name])
+
+    def load_shape(self, name: str) -> FloatArray:
+        """Read a shape from the config's shapes folder as a surface, without sending it
+
+        :raises ValueError: if there is no such shape, or its file is invalid
+        """
+        files = self.config.shape_files()
+        if name not in files:
+            self._reject(f"No shape {name!r}; the config has {sorted(files)}")
+        try:
+            return read_shape(files[name], self.actuator_map)
+        except ValueError as error:
+            self._reject(str(error))
+
+    def set_shape(self, name: str) -> FloatArray:
+        """Apply a shape from the config's shapes folder (see load_shape)
+
+        :return: the surface that was applied, after clipping
+        """
+        return self.set_surface(self.load_shape(name))
 
     def poke(
         self,
@@ -1010,12 +1066,42 @@ class BmcDmController(HardwareDeviceBase):  # type: ignore[misc]
         self.report_info(f"Loaded the last command from {path}; restore() sends it again")
         return saved
 
+    def _open(self, device: Any, serial: str) -> None:
+        """Point the SDK at the config's folders and card, then open the DM and check its size
+
+        Never calls close_dm() after open_dm() fails: some PCIe open failures return before
+        the SDK sets up its private state, and BMC_PCIeClose dereferences that state, which
+        crashes the process (BMC_PCIeApi.cpp in DM-SDK 4.1.3).
+
+        :raises DMError: if a path, the card or the open fails, or the actuator count differs
+        """
+        if (profiles := self.config.sdk_profiles_path) is not None:
+            self._check(device, device.set_profiles_path(str(profiles)), f"set {profiles}")
+        if (maps := self.config.sdk_maps_path) is not None:
+            self._check(device, device.set_maps_path(str(maps)), f"set {maps}")
+        if (calibrations := self.config.sdk_calibrations_path) is not None:
+            self._check(
+                device, device.set_calibrations_path(str(calibrations)), f"set {calibrations}"
+            )
+        self._select_card(device)
+        self._check(device, device.open_dm(serial), f"open DM {serial}")
+        if (count := device.num_actuators()) != self.actuator_map.num_actuators:
+            device.close_dm()
+            self._raise_dm_error(
+                f"DM {serial} has {count} actuators, the {self.config.name} actuator map "
+                f"has {self.actuator_map.num_actuators}"
+            )
+
     def _read_reply(self) -> FloatArray:
         """Read the last command vector back from the SDK"""
         with self.lock:
             if self._device is None:
                 self._raise_dm_error("DM is not connected")
-            vector = np.asarray(self._device.get_actuator_data(), dtype=np.float64)
+            return self._read_back(self._device)
+
+    def _read_back(self, device: Any) -> FloatArray:
+        """Read the last command vector back from an open SDK device"""
+        vector = np.asarray(device.get_actuator_data(), dtype=np.float64)
         if vector.shape != (self.actuator_map.num_actuators,):
             self._raise_dm_error(f"SDK returned {vector.size} actuator values")
         return vector
