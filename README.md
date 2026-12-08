@@ -4,7 +4,7 @@ Python driver for Boston Micromachines (BMC) deformable mirrors (DMs), built on 
 DM-SDK and `hardware_device_base`. Each mirror is one folder under `configs/`: a short
 TOML file with BMC's profile and map, the actuator map and the flats beside it. The SDK
 reads the profile and map from that folder, so one machine can drive several mirrors,
-one controller per config (section 4.7). The quick start below takes you from a mirror's
+one controller per config (section 4.8). The quick start below takes you from a mirror's
 files to a running mirror; everything after it is reference.
 
 ## Quick start
@@ -153,7 +153,7 @@ dm.restore()  # send the previous session's last command again
 - **No mirror yet?** [Section 11](#11-trying-it-without-a-mirror) runs everything on the
   SDK's dummy driver.
 - **Several mirrors?** One config folder each, one controller each
-  ([4.7](#47-several-mirrors-on-one-machine)).
+  ([4.8](#48-several-mirrors-on-one-machine)).
 
 ## Reference
 
@@ -368,6 +368,7 @@ configs/sight/
   KILO648.map          BMC's channel map, named in the profile; read by the SDK from here
   actuator_map.txt     required, always this name
   flats/Sight_INST_flat.npy  ...   flats, under the optical team's names, listed in the TOML
+  shapes/              other shapes, found by file name; not listed in the TOML
   last_command.npy     written by the driver (git-ignored)
 ```
 
@@ -452,11 +453,22 @@ Row 0 of the file is row 0 of every surface. How that grid appears on a camera
 | `.npy` | A surface: a `side x side` numpy array of finite values. Values in cells without an actuator are ignored |
 | `.txt` | A vector: `num_actuators` numbers in actuator order (BMC's text format), whitespace or newline separated |
 
-Flats are read-only once loaded. Values above the soft limits are clipped when applied
-(with a warning). To try a flat that is not in the config, load it yourself and send it:
-`dm.set_surface(np.load("other_flat.npy"))`.
+A `.npy` file may also hold a vector of `num_actuators` values. Flats are read-only once
+loaded. Values above the soft limits are clipped when applied (with a warning). To try a
+file that is not in the config, read it with `read_shape(path, dm.actuator_map)` and send
+it with `dm.set_surface(...)`.
 
-### 4.5 Last command (`last_command.npy`)
+### 4.5 Shapes (`shapes/`)
+
+Shapes are files in the formats of 4.4, kept in `shapes/` beside the TOML and named by
+their file name without the suffix (`shapes/coma_005.npy` is `coma_005`). They are not
+listed in the TOML and are read only when asked for, so adding one needs no config change
+and a bad file only fails when it is used. Other files (such as a `.json` record of how a
+shape was made) are ignored, and two files with the same name and different suffixes are
+refused. `config.shape_files()` lists them; `dm.load_shape(name)` reads one as a surface
+and `dm.set_shape(name)` applies it. A config without the folder has no shapes.
+
+### 4.6 Last command (`last_command.npy`)
 
 - Written after every command the driver sends, including each step of `flash_edge` and
   `simulate_turbulence`: a vector of `num_actuators` values, after clipping.
@@ -467,7 +479,7 @@ Flats are read-only once loaded. Values above the soft limits are clipped when a
 - Shared by every TOML in the same folder. Delete it to forget the last shape.
 - Git-ignored, so runtime state is never committed.
 
-### 4.6 Building a config in code
+### 4.7 Building a config in code
 
 `DMConfig` holds a loaded config and can also be built directly:
 
@@ -497,7 +509,7 @@ checks a profile only when `serial_number` and `sdk_profiles_path` are both give
 `dataclasses.replace` derives a variant of a loaded config, checked again, for example
 `replace(DMConfig.load("configs/sight/sight.toml"), last_command_path=None)`.
 
-### 4.7 Several mirrors on one machine
+### 4.8 Several mirrors on one machine
 
 Give each mirror its own config folder and each its own controller:
 
@@ -555,8 +567,10 @@ Creating a controller loads and checks the config only; it never touches the SDK
 
 `connect()` raises `DMError` if the SDK module is missing, the DM is already connected,
 the SDK reports an error (for example, no profile for that serial), or the actuator
-count differs from the map. On a count mismatch it closes the mirror it opened, which
-zeroes that mirror. It raises `ValueError` if no serial number is known.
+count differs from the map. On a count mismatch, or if the first readback fails, it
+closes the mirror it opened, which zeroes that mirror, and the controller can connect
+again. After the SDK's `open_dm()` itself fails, nothing is closed (see section 9). It
+raises `ValueError` if no serial number is known.
 
 ### 5.3 Sending commands
 
@@ -568,6 +582,7 @@ returns the surface that was applied, after clipping. All of them need a connect
 | `set_vector(vector)` | One value per actuator, in actuator order |
 | `set_surface(surface)` | A `side x side` surface; cells without an actuator are ignored |
 | `set_flat(name=None)` | A flat from the config, by default the default flat |
+| `set_shape(name)` | A shape from `shapes/` (4.5); `load_shape(name)` reads it without sending |
 | `zero()` | 0 on every actuator |
 | `initialize()` | The default flat, or zeros without one; returns `True` and marks the DM initialized (`is_initialized()`) |
 | `poke(pattern, amplitude, *, bias=None, **pattern_args)` | `bias + amplitude x pattern` (see 5.4) |
@@ -776,6 +791,12 @@ works:
 - **SDK calls on a closed mirror crash Python** (segmentation fault). The driver checks
   the connection before every call, so this cannot happen through the driver; do not
   call the `bmc` module directly on a closed mirror.
+- **A failed PCIe open can leave the card open and must not be closed.** Three early
+  failures in `BMC_PCIeOpenDM` (the hardware revision read, the design ID check and the
+  mode register write) return with the card's device node still open and before the SDK
+  sets up its private state. `close_dm()` would then dereference that missing state and
+  crash, so the driver never calls it after a failed `open_dm()`. The device node stays
+  open until the process exits.
 - **Serial numbers are exactly 11 characters**, e.g. `30CW009#052`. Others fail with
   "An invalid serial number was entered."
 - **A missing profile** fails with "Error opening file." The SDK looks for
@@ -785,7 +806,7 @@ works:
   without a message. The driver refuses them when the config loads.
 - **PCIe cards are picked by number.** `set_device_id()` before `open_dm()` selects one;
   without it, or with a number above the card count, the SDK takes the next card itself
-  (section 4.7).
+  (section 4.8).
 - **A card the process cannot open looks absent.** The SDK counts cards by opening their
   device nodes, so missing permissions end in "No PCIe DM devices were found" and "No
   hardware found". Group membership applies to processes started after it was granted:
@@ -830,6 +851,9 @@ capped commands at 0.8, so on the old setup it was never applied whole. `flat_in
 the mirror flipped across its diagonal. The old control code sent the `.npy` flats row by
 row, as this driver does, and they agree better with BMC's factory flat that way; the
 mirror's orientation test (`letter_f` on the camera) settles it.
+
+`shapes/` is empty for now. Shapes saved during calibrations on SIGHT are added there, each
+with a `.json` record of how it was made, once they are worth keeping.
 
 Actuator indices are counted from 0, as in the lab's original code. Patterns match that
 code exactly, except `letter_f`, which is centered on the grid.

@@ -20,6 +20,7 @@ from bmc_dm import (
     LAST_COMMAND_FILE,
     NO_ACTUATOR,
     PROFILE_KEY,
+    SHAPES_FOLDER,
     ActuatorMap,
     BmcDmController,
     ConfigError,
@@ -34,6 +35,7 @@ from bmc_dm import (
     edge,
     grid,
     letter_f,
+    read_shape,
     rows,
     sine,
     zernike,
@@ -336,6 +338,7 @@ def test_load_bundle(tmp_path: Path) -> None:
     assert config.profile is not None and config.profile.driver_type == DriverType.PCIE
     assert config.logfile == str(tmp_path / "logs" / "dm")
     assert config.last_command_path == tmp_path / LAST_COMMAND_FILE
+    assert config.shapes_path == tmp_path / SHAPES_FOLDER and not config.shape_files()
     np.testing.assert_array_equal(config.flats["surface"], np.where(SIGHT_MAP.mask, 0.5, 0.0))
     np.testing.assert_allclose(
         config.flats["vector"], SIGHT_MAP.to_surface(np.linspace(0, 0.6, 648))
@@ -375,7 +378,7 @@ def test_single_flat_is_the_default(tmp_path: Path) -> None:
         ('serial_number = "SERIAL"', 'serial_number = "NOPROFILE"', "NOPROFILE.dm"),
         ("maximum = 0.8", "maximum = 1.5", "Soft limits"),
         ('default_flat = "surface"', 'default_flat = "missing"', "Default flat"),
-        ('surface = "surface.npy"', 'surface = "surface.fits"', ".npy or .txt"),
+        ('surface = "surface.npy"', 'surface = "surface.fits"', r"one of \.npy, \.txt"),
         ('surface = "surface.npy"', 'surface = "missing.npy"', "missing.npy"),
         ("[dm]", "[dm", "dm.toml"),
     ],
@@ -394,7 +397,7 @@ def test_config_file_errors(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match="surface.npy"):
         DMConfig.load(path)
     np.save(tmp_path / "surface.npy", np.zeros((10, 10)))
-    with pytest.raises(ConfigError, match="Flat 'surface'"):
+    with pytest.raises(ConfigError, match=r"surface.npy: expected 648 values"):
         DMConfig.load(path)
     np.save(tmp_path / "surface.npy", np.zeros((28, 28)))
     np.savetxt(tmp_path / "vector.txt", np.zeros(100))
@@ -481,6 +484,71 @@ def test_sight_bundle() -> None:
     assert set(config.flats) == SIGHT_FLATS and config.default_flat == "inst"
     for flat in config.flats.values():
         assert not flat[~SIGHT_MAP.mask].any() and 0.0 <= flat.min() and flat.max() <= SIGHT_MAXIMUM
+    assert config.shapes_path == folder / SHAPES_FOLDER and config.shapes_path.is_dir()
+    for name, path in config.shape_files().items():
+        assert read_shape(path, SIGHT_MAP).shape == SIGHT_MAP.shape, name
+
+
+# Shapes
+
+
+def test_read_shape_formats(tmp_path: Path) -> None:
+    """Check .npy surfaces and vectors and .txt vectors read as the same surface"""
+    vector = np.linspace(0.0, 0.6, 648)
+    surface = SIGHT_MAP.to_surface(vector)
+    np.save(tmp_path / "surface.npy", surface)
+    np.save(tmp_path / "vector.npy", vector)
+    np.savetxt(tmp_path / "vector.txt", vector)
+    for name in ("surface.npy", "vector.npy", "vector.txt"):
+        np.testing.assert_allclose(read_shape(tmp_path / name, SIGHT_MAP), surface)
+
+
+@pytest.mark.parametrize(
+    "name, write, match",
+    [
+        ("shape.fits", lambda path: path.write_text("x"), r"one of \.npy, \.txt"),
+        ("missing.npy", None, "missing.npy"),
+        ("short.npy", lambda path: np.save(path, np.zeros(10)), r"got shape \(10,\)"),
+        ("grid.txt", lambda path: np.savetxt(path, np.zeros((28, 28))), r"got shape \(28, 28\)"),
+        ("nan.npy", lambda path: np.save(path, np.full(648, np.nan)), "NaN"),
+        ("broken.npy", lambda path: path.write_bytes(b"not numpy"), "broken.npy"),
+    ],
+)
+def test_read_shape_rejects(
+    tmp_path: Path, name: str, write: Callable[[Path], None] | None, match: str
+) -> None:
+    """Check bad shape files raise ValueError naming the file and the problem"""
+    path = tmp_path / name
+    if write is not None:
+        write(path)
+    with pytest.raises(ValueError, match=match):
+        read_shape(path, SIGHT_MAP)
+
+
+def test_shapes_folder(tmp_path: Path) -> None:
+    """Check shapes are found by name in shapes/, loaded without sending, and applied"""
+    bundle = _bundle(tmp_path)
+    shapes = tmp_path / SHAPES_FOLDER
+    shapes.mkdir()
+    np.save(shapes / "tilt.npy", np.linspace(0.0, 0.6, 648))
+    np.savetxt(shapes / "focus.txt", np.full(648, 0.3))
+    (shapes / "focus.json").write_text("{}")
+    dm = BmcDmController(bundle, log=False)
+    assert sorted(dm.config.shape_files()) == ["focus", "tilt"]
+    dm.connect()
+    np.testing.assert_allclose(dm.load_shape("focus"), SIGHT_MAP.to_surface(np.full(648, 0.3)))
+    assert not _sdk().sent
+    dm.set_shape("tilt")
+    np.testing.assert_allclose(_sdk().sent[-1], np.linspace(0.0, 0.6, 648))
+    with pytest.raises(ValueError, match="No shape 'coma'"):
+        dm.load_shape("coma")
+    np.save(shapes / "short.npy", np.zeros(5))
+    with pytest.raises(ValueError, match="short.npy"):
+        dm.set_shape("short")
+    assert len(_sdk().sent) == 1
+    np.save(shapes / "focus.npy", np.zeros(648))
+    with pytest.raises(ConfigError, match="share a name"):
+        dm.config.shape_files()
 
 
 # Controller: connection
@@ -607,6 +675,23 @@ def test_connect_failures(config: DMConfig, monkeypatch: pytest.MonkeyPatch) -> 
     assert FakeBmcDm.instances[-1].close_count == 1 and not dm.is_connected()
     status, message = dm.get_status()
     assert status == -1 and "952 actuators" in message
+    # close_dm after a failed open_dm can crash the SDK, so it must never be called
+    assert FakeBmcDm.instances[0].close_count == 0
+
+
+def test_failed_readback_closes_and_allows_reconnect(
+    config: DMConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Check a bad first readback closes the opened DM and leaves the controller reusable"""
+    dm = BmcDmController(config, log=False)
+    readback = FakeBmcDm.get_actuator_data
+    monkeypatch.setattr(FakeBmcDm, "get_actuator_data", lambda _self: [0.0] * 10)
+    with pytest.raises(DMError, match="10 actuator values"):
+        dm.connect()
+    assert FakeBmcDm.instances[0].close_count == 1 and not dm.is_connected()
+    monkeypatch.setattr(FakeBmcDm, "get_actuator_data", readback)
+    dm.connect()
+    assert dm.is_connected() and dm.status_report().mirror_state == MirrorState.ZEROED
 
 
 def test_connect_twice_raises(dm: BmcDmController) -> None:
