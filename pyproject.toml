@@ -1,10 +1,11 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=68", "setuptools-scm>=8"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "bmc_dm"
-version = "0.1.0"
+# Version is taken from the latest git tag (e.g. v1.0.0) by setuptools-scm.
+dynamic = ["version"]
 description = "Single-file driver for BMC deformable mirrors, configured by TOML bundles"
 readme = "README.md"
 license = { text = "MIT" }
@@ -33,3 +34,6 @@ ignore_missing_imports = true
 
 [tool.ruff]
 line-length = 100
+
+[tool.setuptools_scm]
+# Empty section enables setuptools-scm; the version comes from git tags.
