@@ -1,5 +1,7 @@
 # bmc_dm
 
+[![TeamCity](https://img.shields.io/github/checks-status/COO-Utilities/bmc_dm/main?label=TeamCity)](http://plum.caltech.edu:8112/buildConfiguration/CooUtilities_bmc_dm) [![version](https://img.shields.io/github/v/tag/COO-Utilities/bmc_dm?sort=semver&label=version)](https://github.com/COO-Utilities/bmc_dm/tags) ![python](https://img.shields.io/badge/python-%E2%89%A53.12-blue) <!-- teamcity-status -->
+
 Python driver for Boston Micromachines (BMC) deformable mirrors (DMs), built on BMC's
 DM-SDK and `hardware_device_base`. Each mirror is one folder under `configs/`: a short
 TOML file with BMC's profile and map, the actuator map and the flats beside it. The SDK
